@@ -1,7 +1,11 @@
 # Containerized self-hosted runner. On the dev machine, from this directory:
 #
-#   export DOCKER_GID=$(stat -c %g /var/run/docker.sock)
-#   RUNNER_TOKEN=<token> docker compose up -d --build     # first start only needs the token
+#   docker build --network host -t runpod-render-runner:latest \
+#     --build-arg DOCKER_GID=$(stat -c %g /var/run/docker.sock) --build-arg RUNNER_UID=$(id -u) .
+#   RUNNER_TOKEN=<token> docker compose up -d     # first start only needs the token
+#
+# The image is built with plain `docker build --network host`: downloads over the VPN-routed bridge
+# time out (MTU), and compose builds with host networking need an extra entitlement.
 #   docker compose logs -f
 #
 # Registration token (short-lived; never store it), from a machine where `gh` is a repo admin:
@@ -15,12 +19,8 @@ name: runpod-render-runner
 
 services:
   runner:
-    build:
-      context: .
-      args:
-        DOCKER_GID: ${DOCKER_GID:?export DOCKER_GID=$(stat -c %g /var/run/docker.sock)}
-        RUNNER_UID: ${RUNNER_UID:-1000} # host user's uid (id -u)
     image: runpod-render-runner:latest
+    pull_policy: never
     restart: unless-stopped
     network_mode: host # same view of the private network as the host
     environment:
