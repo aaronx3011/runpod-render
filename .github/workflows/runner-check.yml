@@ -16,6 +16,6 @@ jobs:
       - run: |
           docker version --format 'docker {{.Server.Version}}'
           docker compose version
-          df -h "$(docker info --format '{{.DockerRootDir}}')"
+          docker run --rm -v "$(docker info --format '{{.DockerRootDir}}'):/r:ro" alpine:3.22 df -h /r
           test -f "$HOME/.config/runpod-render/control.env" && echo "control.env present" || echo "control.env MISSING"
           docker compose -p runpod-render-control ps 2>/dev/null || true
