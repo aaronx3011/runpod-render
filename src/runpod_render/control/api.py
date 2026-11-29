@@ -1,4 +1,5 @@
-"""FastAPI app: client API (/v1), worker callbacks (/worker/v1), RunPod webhook, health.
+"""FastAPI app: client API (/v1), worker callbacks (/worker/v1), RunPod webhook, health,
+admin API (/admin/v1) and dashboard (/dashboard).
 
     python -m runpod_render.control api --port 8080
 """
@@ -31,7 +32,7 @@ from runpod_render.contracts import (
     SubmitJobRequest,
 )
 
-from . import scheduler, service
+from . import admin, scheduler, service
 from .context import Context
 from .db import Attempt, Job, Project, Upload, new_id
 from .settings import Settings
@@ -227,6 +228,7 @@ def create_app(ctx: Context | None = None) -> FastAPI:
             background.add_task(scheduler.reconcile_attempt, c, attempt_id)
         return {"ok": True}
 
+    admin.register(app, get_ctx, get_session)
     return app
 
 
