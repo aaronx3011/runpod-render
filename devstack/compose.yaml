@@ -26,6 +26,7 @@ x-control-env: &control-env
   DATABASE_URL: postgresql+psycopg://render:render-dev@postgres:5432/render
   PUBLIC_BASE_URL: http://control-api:8080
   RUNPOD_WEBHOOK_SECRET: dev-webhook-secret
+  ADMIN_API_KEY: dev-admin-key # dashboard: http://127.0.0.1:58080/dashboard
   MAX_ACTIVE_RENDERS: "7"
   RECONCILE_INTERVAL_S: "5"
 

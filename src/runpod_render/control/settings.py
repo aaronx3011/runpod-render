@@ -34,6 +34,7 @@ class Settings:
     runpod_endpoint_t2v: str = ""
     runpod_endpoint_omni: str = ""
     runpod_webhook_secret: str = ""
+    admin_api_key: str = ""  # bearer key for /admin/v1 and the dashboard; empty disables them
     runpod_timeout_s: float = 10.0
     runpod_execution_timeout_s: int = 1800  # RunPod policy.executionTimeout
     model_revision_t2v: str = ""
@@ -82,6 +83,7 @@ class Settings:
             "runpod_endpoint_t2v": _env("RUNPOD_ENDPOINT_T2V", ""),
             "runpod_endpoint_omni": _env("RUNPOD_ENDPOINT_OMNI", ""),
             "runpod_webhook_secret": _env("RUNPOD_WEBHOOK_SECRET", ""),
+            "admin_api_key": _env("ADMIN_API_KEY", ""),
             "model_revision_t2v": _env("MODEL_REVISION_T2V", fallback_rev),
             "model_revision_omni": _env("MODEL_REVISION_OMNI", fallback_rev),
         }

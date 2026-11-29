@@ -1,0 +1,132 @@
+"""Admin API (/admin/v1) and the read-only operations dashboard (/dashboard).
+
+Authenticated with ADMIN_API_KEY (Bearer). When the key is unset, every admin route returns 404.
+The dashboard HTML itself is public and holds no data; it asks for the key and calls /admin/v1.
+"""
+
+import hmac
+from datetime import UTC, datetime, timedelta
+from importlib.resources import files
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, Header, Query
+from fastapi.responses import HTMLResponse
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from runpod_render.contracts import JobStatus
+
+from . import service
+from .context import Context
+from .db import ACTIVE_ATTEMPT_STATUSES, Attempt, Job, Project
+
+_DASHBOARD = files(__package__).joinpath("static/dashboard.html")
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+def _attempt(a: Attempt) -> dict:
+    return {"id": a.id, "fence": a.fence, "status": a.status, "runpod_endpoint": a.runpod_endpoint,
+            "runpod_job_id": a.runpod_job_id, "runpod_status": a.runpod_status, "worker_id": a.worker_id,
+            "stage": a.stage, "progress": a.progress, "error": a.error, "error_type": a.error_type,
+            "retryable": a.retryable, "timings": a.timings, "submitted_at": _iso(a.submitted_at),
+            "claimed_at": _iso(a.claimed_at), "finished_at": _iso(a.finished_at),
+            "lease_expires_at": _iso(a.lease_expires_at), "created_at": _iso(a.created_at)}
+
+
+def _job(j: Job, project_name: str | None, current: Attempt | None) -> dict:
+    params = j.params or {}
+    return {"id": j.id, "project_id": j.project_id, "project": project_name, "operation_id": j.operation_id,
+            "kind": j.kind, "status": j.status, "prompt": params.get("prompt"), "params": params,
+            "references": len(j.reference_upload_ids or []), "attempts": j.attempt_count, "error": j.error,
+            "timings": j.timings, "video_bytes": j.result_video_bytes,
+            "stage": current.stage if current else None, "progress": current.progress if current else None,
+            "attempt_status": current.status if current else None,
+            "runpod_status": current.runpod_status if current else None,
+            "created_at": _iso(j.created_at), "started_at": _iso(j.started_at),
+            "finished_at": _iso(j.finished_at), "updated_at": _iso(j.updated_at)}
+
+
+def register(app: FastAPI, get_ctx, get_session) -> None:
+    Ctx = Annotated[Context, Depends(get_ctx)]
+
+    def require_admin(c: Ctx, authorization: str | None = Header(None)) -> None:
+        expected = c.settings.admin_api_key
+        if not expected:
+            raise service.NotFound("not found")
+        token = (authorization or "").removeprefix("Bearer ").strip()
+        if not token or not hmac.compare_digest(token.encode(), expected.encode()):
+            raise service.Unauthorized("invalid admin key")
+
+    Db = Annotated[Session, Depends(get_session)]
+    Admin = Depends(require_admin)
+
+    @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+    def dashboard():
+        return HTMLResponse(_DASHBOARD.read_text(encoding="utf-8"),
+                            headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
+                                     "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                                                "script-src 'self' 'unsafe-inline'; "
+                                                                "media-src 'self' https:; frame-ancestors 'none'"})
+
+    @app.get("/admin/v1/overview", dependencies=[Admin])
+    def overview(session: Db, c: Ctx, limit: int = Query(100, ge=1, le=500),
+                 status: JobStatus | None = None, project_id: str | None = None):
+        projects = list(session.scalars(select(Project).order_by(Project.name)))
+        names = {p.id: p.name for p in projects}
+        active_by_project = dict(session.execute(
+            select(Attempt.project_id, func.count()).where(Attempt.status.in_(ACTIVE_ATTEMPT_STATUSES))
+            .group_by(Attempt.project_id)).all())
+        status_counts = dict(session.execute(select(Job.status, func.count()).group_by(Job.status)).all())
+        queued_by_project = dict(session.execute(
+            select(Job.project_id, func.count()).where(Job.status == JobStatus.QUEUED.value)
+            .group_by(Job.project_id)).all())
+        since = datetime.now(UTC) - timedelta(hours=24)
+        done_24h = session.scalar(select(func.count()).select_from(Job).where(
+            Job.status == JobStatus.COMPLETED.value, Job.finished_at >= since)) or 0
+        failed_24h = session.scalar(select(func.count()).select_from(Job).where(
+            Job.status == JobStatus.FAILED.value, Job.finished_at >= since)) or 0
+
+        q = select(Job)
+        if status is not None:
+            q = q.where(Job.status == status.value)
+        if project_id:
+            q = q.where(Job.project_id == project_id)
+        jobs = list(session.scalars(q.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit)))
+        ids = [j.current_attempt_id for j in jobs if j.current_attempt_id]
+        attempts = {a.id: a for a in session.scalars(select(Attempt).where(Attempt.id.in_(ids)))} if ids else {}
+        s = c.settings
+        return {
+            "now": datetime.now(UTC).isoformat(),
+            "active": sum(active_by_project.values()), "max_active": s.max_active_renders,
+            "status_counts": status_counts, "completed_24h": done_24h, "failed_24h": failed_24h,
+            "endpoints": {"t2v": bool(s.runpod_endpoint_t2v), "omni": bool(s.runpod_endpoint_omni)},
+            "projects": [{"id": p.id, "name": p.name, "max_active": p.max_active,
+                          "active": active_by_project.get(p.id, 0), "queued": queued_by_project.get(p.id, 0)}
+                         for p in projects],
+            "jobs": [_job(j, names.get(j.project_id), attempts.get(j.current_attempt_id)) for j in jobs],
+        }
+
+    @app.get("/admin/v1/jobs/{job_id}", dependencies=[Admin])
+    def job_detail(job_id: str, session: Db):
+        job = session.get(Job, job_id)
+        if job is None:
+            raise service.NotFound("job not found")
+        project = session.get(Project, job.project_id)
+        attempts = list(session.scalars(select(Attempt).where(Attempt.job_id == job_id).order_by(Attempt.fence)))
+        current = next((a for a in attempts if a.id == job.current_attempt_id), None)
+        return {"job": _job(job, project.name if project else None, current),
+                "attempts": [_attempt(a) for a in attempts]}
+
+    @app.get("/admin/v1/jobs/{job_id}/download", dependencies=[Admin])
+    def job_download(job_id: str, session: Db, c: Ctx):
+        job = session.get(Job, job_id)
+        if job is None:
+            raise service.NotFound("job not found")
+        if job.status != JobStatus.COMPLETED.value or not job.result_video_key:
+            raise service.Conflict(f"job is {job.status}, nothing to download")
+        ttl = c.settings.download_ttl_s
+        return {"url": c.storage.presign_get(job.result_video_key, ttl),
+                "manifest_url": c.storage.presign_get(job.result_manifest_key, ttl)}

@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Render dashboard</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #fff; --text: #1b1f24; --muted: #667085; --line: #e4e7ec;
+    --accent: #3a5bd9; --ok: #12805c; --warn: #b54708; --bad: #c4320a; --run: #3a5bd9; --idle: #667085;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111418; --panel: #1a1e24; --text: #e6e8eb; --muted: #98a2b3; --line: #2b313a;
+            --accent: #7b96ff; --ok: #3ccb8f; --warn: #f5a524; --bad: #ff6b4a; --run: #7b96ff; --idle: #98a2b3; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header .spacer { flex: 1; }
+  .muted { color: var(--muted); }
+  main { padding: 20px 24px 40px; max-width: 1400px; margin: 0 auto; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .tile .label { font-size: 12px; color: var(--muted); }
+  .tile .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .meter { height: 6px; border-radius: 3px; background: var(--line); margin-top: 8px; overflow: hidden; }
+  .meter > span { display: block; height: 100%; background: var(--accent); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 20px; overflow: hidden; }
+  section > h2 { font-size: 13px; font-weight: 600; margin: 0; padding: 12px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: center; }
+  section > h2 .spacer { flex: 1; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; font-weight: 500; color: var(--muted); }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody.click tr { cursor: pointer; }
+  tbody.click tr:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  tr.sel { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  td.nw { white-space: nowrap; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .prompt { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
+  .s-queued { color: var(--idle); } .s-running { color: var(--run); } .s-completed { color: var(--ok); }
+  .s-failed { color: var(--bad); } .s-cancelled { color: var(--warn); }
+  .bar { width: 110px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; display: inline-block; vertical-align: middle; margin-left: 6px; }
+  .bar > span { display: block; height: 100%; background: var(--run); }
+  .empty { padding: 28px 14px; text-align: center; color: var(--muted); }
+  input, select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; }
+  button { cursor: pointer; } button:hover { border-color: var(--accent); }
+  .detail { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; padding: 14px; }
+  @media (max-width: 900px) { .detail { grid-template-columns: 1fr; } .hide-sm { display: none; } }
+  .detail h3 { font-size: 12px; color: var(--muted); font-weight: 500; margin: 0 0 6px; }
+  .detail .block { margin-bottom: 14px; }
+  .detail pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+  .detail p.prompt-full { margin: 0; white-space: pre-wrap; }
+  dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; margin: 0; }
+  dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-variant-numeric: tabular-nums; word-break: break-all; }
+  video { width: 100%; border-radius: 6px; background: #000; }
+  .err { color: var(--bad); }
+  #login { max-width: 420px; margin: 80px auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 22px; }
+  #login h2 { margin: 0 0 6px; font-size: 16px; }
+  #login input { width: 100%; margin: 12px 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ok); margin-right: 6px; }
+  .dot.stale { background: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Render dashboard</h1>
+  <span class="muted" id="updated"></span>
+  <span class="spacer"></span>
+  <label class="muted"><input type="checkbox" id="auto" checked> auto-refresh</label>
+  <button id="logout" hidden>Forget key</button>
+</header>
+
+<div id="login" hidden>
+  <h2>Admin key</h2>
+  <div class="muted">Enter the control plane's <code>ADMIN_API_KEY</code>. It is kept in this browser only.</div>
+  <form id="loginForm"><input id="key" type="password" autocomplete="off" placeholder="admin key" required><button type="submit">Open dashboard</button></form>
+  <div class="err" id="loginErr"></div>
+</div>
+
+<main id="app" hidden>
+  <div class="tiles" id="tiles"></div>
+
+  <section>
+    <h2>Projects</h2>
+    <table>
+      <thead><tr><th>Project</th><th class="num">Active</th><th class="num">Lane limit</th><th class="num">Queued</th></tr></thead>
+      <tbody id="projects"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Jobs <span class="spacer"></span>
+      <select id="fStatus"><option value="">all statuses</option><option>queued</option><option>running</option><option>completed</option><option>failed</option><option>cancelled</option></select>
+      <select id="fProject"><option value="">all projects</option></select>
+    </h2>
+    <table>
+      <thead><tr><th>Created</th><th>Project</th><th>Kind</th><th>Prompt</th><th>Status</th><th class="hide-sm">Stage</th><th class="num">Tries</th><th class="num">Duration</th></tr></thead>
+      <tbody id="jobs" class="click"></tbody>
+    </table>
+  </section>
+
+  <section id="detailSec" hidden>
+    <h2><span id="detailTitle">Job</span><span class="spacer"></span><button id="closeDetail">Close</button></h2>
+    <div class="detail" id="detail"></div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const KEY = "rr_admin_key";
+  const $ = (id) => document.getElementById(id);
+  let selected = null, timer = null, lastOk = 0;
+
+  function el(tag, attrs = {}, ...kids) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") n.className = v; else if (k === "style") n.style.cssText = v;
+      else if (k.startsWith("on")) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v);
+    }
+    for (const k of kids) if (k !== null && k !== undefined) n.append(k instanceof Node ? k : String(k));
+    return n;
+  }
+  function fmtTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso), today = d.toDateString() === new Date().toDateString();
+    return d.toLocaleString([], today ? {hour: "2-digit", minute: "2-digit", second: "2-digit"}
+                                      : {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  }
+  function fmtDur(a, b) {
+    if (!a) return "—";
+    const s = Math.max(0, ((b ? new Date(b) : new Date()) - new Date(a)) / 1000);
+    if (s < 60) return s.toFixed(0) + "s";
+    if (s < 3600) return Math.floor(s / 60) + "m " + Math.floor(s % 60) + "s";
+    return Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m";
+  }
+  const fmtBytes = (n) => n == null ? "—" : n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : (n / 1e3).toFixed(0) + " kB";
+  const badge = (s) => el("span", {class: "badge s-" + s}, s);
+
+  async function api(path) {
+    const r = await fetch(path, {headers: {Authorization: "Bearer " + localStorage.getItem(KEY)}, cache: "no-store"});
+    if (r.status === 401 || r.status === 404) { const e = new Error("unauthorized"); e.auth = true; throw e; }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    return r.json();
+  }
+
+  function showLogin(msg) {
+    clearInterval(timer); timer = null;
+    $("app").hidden = true; $("logout").hidden = true; $("login").hidden = false;
+    $("loginErr").textContent = msg || "";
+  }
+
+  function tile(label, value, extra) {
+    return el("div", {class: "tile"}, el("div", {class: "label"}, label), el("div", {class: "value"}, value), extra || null);
+  }
+
+  function render(d) {
+    const c = d.status_counts || {};
+    const pct = d.max_active ? Math.min(100, 100 * d.active / d.max_active) : 0;
+    $("tiles").replaceChildren(
+      tile("Active renders", `${d.active} / ${d.max_active}`, el("div", {class: "meter"}, el("span", {style: `width:${pct}%`}))),
+      tile("Queued", c.queued || 0), tile("Running", c.running || 0),
+      tile("Completed (24h)", d.completed_24h), tile("Failed (24h)", d.failed_24h),
+      tile("Endpoints", ["t2v", "omni"].map((k) => `${k} ${d.endpoints[k] ? "✓" : "–"}`).join("  ")),
+    );
+
+    $("projects").replaceChildren(...(d.projects.length ? d.projects.map((p) =>
+      el("tr", {}, el("td", {}, p.name, " ", el("span", {class: "muted"}, p.id)), el("td", {class: "num"}, p.active),
+         el("td", {class: "num"}, p.max_active), el("td", {class: "num"}, p.queued)))
+      : [el("tr", {}, el("td", {colspan: 4, class: "empty"}, "No projects yet. Create one with: python -m runpod_render.control create-project NAME"))]));
+
+    const fp = $("fProject"), cur = fp.value;
+    fp.replaceChildren(el("option", {value: ""}, "all projects"), ...d.projects.map((p) => el("option", {value: p.id}, p.name)));
+    fp.value = cur;
+
+    $("jobs").replaceChildren(...(d.jobs.length ? d.jobs.map((j) => {
+      let stage = "—";
+      if (j.status === "running" || (j.status === "queued" && j.attempt_status)) {
+        stage = el("span", {}, j.stage || j.attempt_status || "",
+          j.progress != null ? el("span", {class: "bar"}, el("span", {style: `width:${Math.round(j.progress * 100)}%`})) : null);
+      }
+      const row = el("tr", {class: j.id === selected ? "sel" : "", onclick: () => openJob(j.id)},
+        el("td", {class: "nw"}, fmtTime(j.created_at)), el("td", {class: "nw"}, j.project || j.project_id), el("td", {}, j.kind),
+        el("td", {class: "prompt", title: j.prompt || ""}, j.prompt || "—"), el("td", {}, badge(j.status)),
+        el("td", {class: "hide-sm"}, stage), el("td", {class: "num"}, j.attempts),
+        el("td", {class: "num"}, j.started_at ? fmtDur(j.started_at, j.finished_at) : "—"));
+      return row;
+    }) : [el("tr", {}, el("td", {colspan: 8, class: "empty"}, "No jobs match."))]));
+  }
+
+  async function refresh() {
+    const qs = new URLSearchParams({limit: "200"});
+    if ($("fStatus").value) qs.set("status", $("fStatus").value);
+    if ($("fProject").value) qs.set("project_id", $("fProject").value);
+    try {
+      const d = await api("/admin/v1/overview?" + qs);
+      render(d); lastOk = Date.now();
+      $("updated").replaceChildren(el("span", {class: "dot"}), "updated " + new Date().toLocaleTimeString());
+      if (selected) await openJob(selected, true);
+    } catch (e) {
+      if (e.auth) return showLogin("That key was not accepted.");
+      $("updated").replaceChildren(el("span", {class: "dot stale"}), "update failed: " + e.message);
+    }
+  }
+
+  function kv(obj) {
+    const dl = el("dl", {class: "kv"});
+    for (const [k, v] of Object.entries(obj)) if (v !== null && v !== undefined && v !== "") dl.append(el("dt", {}, k), el("dd", {}, v));
+    return dl;
+  }
+
+  async function openJob(id, quiet) {
+    selected = id;
+    let d;
+    try { d = await api("/admin/v1/jobs/" + encodeURIComponent(id)); } catch (e) { if (!quiet) alert(e.message); return; }
+    const j = d.job;
+    $("detailSec").hidden = false;
+    $("detailTitle").replaceChildren(j.id, " ", badge(j.status));
+    for (const tr of $("jobs").children) tr.classList.remove("sel");
+
+    const left = el("div", {},
+      el("div", {class: "block"}, el("h3", {}, "Prompt"), el("p", {class: "prompt-full"}, j.prompt || "—")),
+      el("div", {class: "block"}, el("h3", {}, "Job"), kv({
+        project: j.project, operation: j.operation_id, kind: j.kind, references: j.references,
+        created: fmtTime(j.created_at), started: fmtTime(j.started_at), finished: j.finished_at ? fmtTime(j.finished_at) : null,
+        duration: j.started_at ? fmtDur(j.started_at, j.finished_at) : null, video: j.video_bytes ? fmtBytes(j.video_bytes) : null,
+        error: j.error})),
+      el("div", {class: "block"}, el("h3", {}, "Parameters"), el("pre", {}, JSON.stringify(j.params, null, 2))),
+      j.timings ? el("div", {class: "block"}, el("h3", {}, "Timings"), el("pre", {}, JSON.stringify(j.timings, null, 2))) : null);
+
+    const right = el("div", {});
+    if (j.status === "completed") {
+      const holder = el("div", {class: "block"}, el("h3", {}, "Result"));
+      right.append(holder);
+      const existing = document.querySelector("#detail video");
+      if (quiet && existing && existing.dataset.job === j.id) holder.append(existing.closest(".media"));
+      else api("/admin/v1/jobs/" + encodeURIComponent(j.id) + "/download").then((u) => {
+        const v = el("video", {controls: "", preload: "metadata", src: u.url}); v.dataset.job = j.id;
+        holder.append(el("div", {class: "media"}, v, el("div", {}, el("a", {href: u.url, target: "_blank", rel: "noopener"}, "Download video"),
+          " · ", el("a", {href: u.manifest_url, target: "_blank", rel: "noopener"}, "manifest"))));
+      }).catch((e) => holder.append(el("div", {class: "err"}, e.message)));
+    }
+    right.append(el("div", {class: "block"}, el("h3", {}, `Attempts (${d.attempts.length})`),
+      ...(d.attempts.length ? d.attempts.map((a) => el("div", {class: "block"}, el("pre", {}, JSON.stringify(a, null, 2))))
+        : [el("div", {class: "muted"}, "Not admitted yet (waiting for a free slot).")])));
+    $("detail").replaceChildren(left, right);
+    if (!quiet) $("detailSec").scrollIntoView({behavior: "smooth"});
+  }
+
+  function start() {
+    $("login").hidden = true; $("app").hidden = false; $("logout").hidden = false;
+    refresh();
+    clearInterval(timer);
+    timer = setInterval(() => { if ($("auto").checked && !document.hidden) refresh(); }, 3000);
+  }
+
+  $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); localStorage.setItem(KEY, $("key").value.trim()); $("key").value = ""; start(); });
+  $("logout").addEventListener("click", () => { localStorage.removeItem(KEY); showLogin(); });
+  $("closeDetail").addEventListener("click", () => { selected = null; $("detailSec").hidden = true; refresh(); });
+  $("fStatus").addEventListener("change", refresh);
+  $("fProject").addEventListener("change", refresh);
+  if (localStorage.getItem(KEY)) start(); else showLogin();
+})();
+</script>
+</body>
+</html>
