@@ -4,8 +4,9 @@
 # Configuration comes from an env file that exists only on that machine, never in git:
 #   ~/.config/runpod-render/control.env    (template: deploy/control/control.env.example)
 # The workflow sets IMAGE_TAG to the git SHA it built, then runs, in order:
-#   docker compose -f deploy/control/compose.yaml run --rm migrate
-#   docker compose -f deploy/control/compose.yaml up -d --wait api scheduler
+#   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml run --rm migrate
+#   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml up -d --wait api scheduler
+# (--env-file also supplies CONTROL_API_BIND for the port mapping.)
 name: runpod-render-control
 
 x-control: &control
@@ -26,8 +27,9 @@ services:
   api:
     <<: *control
     command: ["python", "-m", "runpod_render.control", "api", "--host", "0.0.0.0", "--port", "8080"]
-    # Loopback only; it is published to RunPod workers through the Cloudflare Tunnel (#494).
-    ports: ["127.0.0.1:${CONTROL_API_PORT:-18080}:8080"]
+    # Loopback by default. Set CONTROL_API_BIND in control.env (e.g. <vpn-ip>:18080) to publish it on a
+    # private interface that a reverse proxy forwards to; never 0.0.0.0.
+    ports: ["${CONTROL_API_BIND:-127.0.0.1:18080}:8080"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
       interval: 10s
