@@ -72,7 +72,8 @@ This repository is public: no secrets, hostnames of private machines or credenti
 
 Dev Postgres: run `deploy/database/compose.yaml` by hand on the database machine (see its header).
 
-Runner setup: copy `scripts/runner/` to the runner machine and run `install-runner.sh` there (see its header).
+Runner setup: the runner is a container; copy `scripts/runner/` to the runner machine and follow the header of
+`scripts/runner/compose.yaml`.
 The self-hosted runner must never run pull request code; `job-guard.sh` refuses anything but `main`.
 
 ## Key rules

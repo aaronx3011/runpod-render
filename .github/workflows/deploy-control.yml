@@ -40,9 +40,11 @@ jobs:
       - name: Preflight
         run: |
           set -euo pipefail
-          free=$(df -P -B1 "$(docker info --format '{{.DockerRootDir}}')" | awk 'NR==2 {print $4}')
-          echo "free: $((free / 1000000000)) GB"
-          [ "$free" -ge $((MIN_FREE_GB * 1000000000)) ] || { echo "::error::less than ${MIN_FREE_GB} GB free"; exit 1; }
+          # The runner is a container, so the daemon's data dir is only visible from a container on the host.
+          root="$(docker info --format '{{.DockerRootDir}}')"
+          free_kb=$(docker run --rm -v "$root:/r:ro" alpine:3.22 df -Pk /r | awk 'NR==2 {print $4}')
+          echo "free for docker: $((free_kb / 1000000)) GB"
+          [ "$free_kb" -ge $((MIN_FREE_GB * 1000000)) ] || { echo "::error::less than ${MIN_FREE_GB} GB free"; exit 1; }
           env_file="$HOME/.config/runpod-render/control.env"
           [ -f "$env_file" ] || { echo "::error::missing control.env on the runner (see deploy/control/control.env.example)"; exit 1; }
           echo "CONTROL_ENV_FILE=$env_file" >> "$GITHUB_ENV"
