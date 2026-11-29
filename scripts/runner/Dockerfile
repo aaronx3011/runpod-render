@@ -23,8 +23,11 @@ RUN curl -fsSL -o /tmp/runner.tar.gz \
   && rm -rf /var/lib/apt/lists/*
 
 ARG DOCKER_GID=999
-RUN groupadd -g "${DOCKER_GID}" hostdocker \
-  && useradd -m -s /bin/bash runner \
+# Same uid as the host user, so the mounted control.env can stay mode 600.
+ARG RUNNER_UID=1000
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+  && groupadd -g "${DOCKER_GID}" hostdocker \
+  && useradd -m -s /bin/bash -u "${RUNNER_UID}" runner \
   && usermod -aG hostdocker runner \
   && mkdir -p /work /home/runner/.config/runpod-render \
   && chown -R runner:runner /opt/actions-runner /work /home/runner
