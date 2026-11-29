@@ -65,7 +65,7 @@ jobs:
           IMAGE_TAG: ${{ github.sha }}
         run: |
           set -euo pipefail
-          compose=(docker compose -f deploy/control/compose.yaml)
+          compose=(docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml)
           "${compose[@]}" run --rm migrate
           "${compose[@]}" up -d --wait --wait-timeout 120 --remove-orphans api scheduler
           "${compose[@]}" ps
@@ -75,7 +75,7 @@ jobs:
         if: failure()
         env:
           IMAGE_TAG: ${{ github.sha }}
-        run: docker compose -f deploy/control/compose.yaml logs --tail 100 || true
+        run: docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml logs --tail 100 || true
 
       - name: Remove old images
         if: success()
