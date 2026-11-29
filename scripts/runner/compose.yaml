@@ -17,7 +17,6 @@ services:
   runner:
     build:
       context: .
-      network: host
       args:
         DOCKER_GID: ${DOCKER_GID:?export DOCKER_GID=$(stat -c %g /var/run/docker.sock)}
         RUNNER_UID: ${RUNNER_UID:-1000} # host user's uid (id -u)
