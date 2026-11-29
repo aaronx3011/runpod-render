@@ -1,5 +1,5 @@
-# Manual check that the self-hosted runner picks up jobs and has room to build. Never triggered
-# by pull requests (see worker-image.yml).
+# Manual check that the self-hosted runner picks up jobs and has room to deploy. Never triggered
+# by pull requests (see deploy-control.yml).
 name: runner-check
 
 on:
@@ -15,6 +15,7 @@ jobs:
     steps:
       - run: |
           docker version --format 'docker {{.Server.Version}}'
-          docker buildx version
+          docker compose version
           df -h "$(docker info --format '{{.DockerRootDir}}')"
-          docker system df
+          test -f "$HOME/.config/runpod-render/control.env" && echo "control.env present" || echo "control.env MISSING"
+          docker compose -p runpod-render-control ps 2>/dev/null || true

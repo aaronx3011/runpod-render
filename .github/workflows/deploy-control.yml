@@ -1,0 +1,83 @@
+# Builds the control plane image on the self-hosted dev machine and (re)deploys the API and
+# scheduler there with Docker Compose (deploy/control/compose.yaml). CPU only: the GPU worker image
+# is never built on this machine.
+#
+# The machine must have ~/.config/runpod-render/control.env (deploy/control/control.env.example).
+#
+# SECURITY: this repository is public. Never add `pull_request` or `pull_request_target` here,
+# or fork code could run on the self-hosted runner. The runner also enforces this itself
+# (scripts/runner/job-guard.sh).
+name: deploy-control
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "deploy/control/**"
+      - ".github/workflows/deploy-control.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-control
+  cancel-in-progress: false
+
+env:
+  IMAGE: runpod-render-control
+  MIN_FREE_GB: "3"
+  KEEP_IMAGES: "3" # current + two previous, for rollback
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, lesbian]
+    timeout-minutes: 20
+    steps:
+      - name: Preflight
+        run: |
+          set -euo pipefail
+          free=$(df -P -B1 "$(docker info --format '{{.DockerRootDir}}')" | awk 'NR==2 {print $4}')
+          echo "free: $((free / 1000000000)) GB"
+          [ "$free" -ge $((MIN_FREE_GB * 1000000000)) ] || { echo "::error::less than ${MIN_FREE_GB} GB free"; exit 1; }
+          env_file="$HOME/.config/runpod-render/control.env"
+          [ -f "$env_file" ] || { echo "::error::missing control.env on the runner (see deploy/control/control.env.example)"; exit 1; }
+          echo "CONTROL_ENV_FILE=$env_file" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          docker build --pull -f deploy/control/Dockerfile \
+            --build-arg "IMAGE_TAG=$GITHUB_SHA" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:$GITHUB_SHA" .
+
+      - name: Deploy
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          compose=(docker compose -f deploy/control/compose.yaml)
+          "${compose[@]}" run --rm migrate
+          "${compose[@]}" up -d --wait --wait-timeout 120 --remove-orphans api scheduler
+          "${compose[@]}" ps
+          echo "deployed \`$IMAGE:$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Logs on failure
+        if: failure()
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: docker compose -f deploy/control/compose.yaml logs --tail 100 || true
+
+      - name: Remove old images
+        if: success()
+        run: |
+          docker image ls "$IMAGE" --format '{{.CreatedAt}}\t{{.Repository}}:{{.Tag}}' \
+            | sort -r | tail -n +"$((KEEP_IMAGES + 1))" | cut -f2 | xargs -r docker image rm || true
+          docker image prune -f --filter "label=org.opencontainers.image.revision" >/dev/null || true

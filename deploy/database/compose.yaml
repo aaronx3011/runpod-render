@@ -1,0 +1,31 @@
+# Dev Postgres for the control plane, on its own machine. Run there by hand (it is not deployed by CI):
+#
+#   cp deploy/database/database.env.example ~/.config/runpod-render/database.env   # fill in, chmod 600
+#   docker compose --env-file ~/.config/runpod-render/database.env -f deploy/database/compose.yaml up -d
+#
+# PG_BIND must be a private address (e.g. the VPN interface) that the control-plane machine can
+# reach; never 0.0.0.0. Data lives in the named volume, so `down` keeps it and `down -v` deletes it.
+name: runpod-render-db
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: render
+      POSTGRES_DB: render
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    ports: ["${PG_BIND:?set PG_BIND, e.g. <vpn-ip>:55432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    restart: unless-stopped
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U render -d render"]
+      interval: 5s
+      retries: 30
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+volumes:
+  pgdata:

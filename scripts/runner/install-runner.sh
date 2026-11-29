@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the GitHub Actions runner for this repository on the build machine, as a systemd
+# Install the GitHub Actions runner for this repository on the dev control-plane machine, as a systemd
 # *user* service of the current login user (no sudo needed). Run it on that machine:
 #
 #   RUNNER_TOKEN=... scripts/runner/install-runner.sh
@@ -9,14 +9,15 @@
 #
 #   gh api -X POST repos/aaronx3011/runpod-render/actions/runners/registration-token --jq .token
 #
-# Needs job-guard.sh and prune.sh next to this script.
+# Needs job-guard.sh next to this script. The runner only builds and runs the CPU control plane
+# (deploy-control.yml), so a few GB of free disk is enough.
 set -euo pipefail
 
 REPO="${REPO:-aaronx3011/runpod-render}"
 RUNNER_DIR="${RUNNER_DIR:-$HOME/actions-runner-runpod-render}"
-RUNNER_NAME="${RUNNER_NAME:-runpod-render-builder}" # public in job logs: no hostnames
+RUNNER_NAME="${RUNNER_NAME:-runpod-render-dev}" # public in job logs: no hostnames
 RUNNER_LABELS="self-hosted,linux,x64,lesbian"
-MIN_FREE_GB="${MIN_FREE_GB:-50}"
+MIN_FREE_GB="${MIN_FREE_GB:-5}"
 TOKEN="${RUNNER_TOKEN:-${1:-}}"
 SERVICE="actions-runner-runpod-render"
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -32,11 +33,9 @@ die() {
 for cmd in curl tar sha256sum python3 flock docker systemctl loginctl; do
   command -v "$cmd" >/dev/null || die "missing command: $cmd"
 done
-for file in job-guard.sh prune.sh; do
-  [ -f "$HERE/$file" ] || die "missing $HERE/$file"
-done
+[ -f "$HERE/job-guard.sh" ] || die "missing $HERE/job-guard.sh"
 docker info >/dev/null 2>&1 || die "this user cannot use docker"
-docker buildx version >/dev/null || die "docker buildx is not installed"
+docker compose version >/dev/null || die "docker compose v2 is not installed"
 
 for dir in "$(docker info --format '{{.DockerRootDir}}')" "$HOME"; do
   free=$(df -P -B1 "$dir" | awk 'NR==2 {print $4}')
@@ -74,7 +73,7 @@ for a in json.load(sys.stdin)["assets"]:
     --work _work
 fi
 
-install -m 0755 "$HERE/job-guard.sh" "$HERE/prune.sh" "$RUNNER_DIR/"
+install -m 0755 "$HERE/job-guard.sh" "$RUNNER_DIR/"
 touch .env
 sed -i '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/d' .env
 echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$RUNNER_DIR/job-guard.sh" >>.env
@@ -99,45 +98,24 @@ TimeoutStopSec=5min
 WantedBy=default.target
 UNIT
 
-cat >"$UNIT_DIR/$SERVICE-prune.service" <<UNIT
-[Unit]
-Description=Prune the runpod-render build cache
-
-[Service]
-Type=oneshot
-ExecStart=$RUNNER_DIR/prune.sh
-UNIT
-
-cat >"$UNIT_DIR/$SERVICE-prune.timer" <<UNIT
-[Unit]
-Description=Weekly prune of the runpod-render build cache
-
-[Timer]
-OnCalendar=weekly
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-UNIT
-
 systemctl --user daemon-reload
 systemctl --user enable "$SERVICE.service"
 systemctl --user restart "$SERVICE.service"
-systemctl --user enable --now "$SERVICE-prune.timer"
 systemctl --user --no-pager status "$SERVICE.service" || true
 
 units="${UNIT_DIR:?}/${SERVICE:?}"
 cat <<DONE
 
 Installed in $RUNNER_DIR (labels: $RUNNER_LABELS).
+Deploys need ~/.config/runpod-render/control.env (deploy/control/control.env.example).
 Logs:  journalctl --user -u $SERVICE -f
 
 To uninstall:
-  systemctl --user disable --now $SERVICE.service $SERVICE-prune.timer
-  rm "${units:?}.service" "${units:?}-prune.service" "${units:?}-prune.timer"
+  systemctl --user disable --now $SERVICE.service
+  rm "${units:?}.service"
   systemctl --user daemon-reload
   cd "$RUNNER_DIR" && ./config.sh remove --token <removal token>
-  rm -rf "${RUNNER_DIR:?}" "${HOME:?}/.cache/runpod-render"
+  rm -rf "${RUNNER_DIR:?}"
 Removal token (from the admin machine):
   gh api -X POST repos/$REPO/actions/runners/remove-token --jq .token
 DONE

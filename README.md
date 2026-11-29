@@ -50,10 +50,13 @@ docker compose -f devstack/compose.yaml --profile control run --rm smoke-full   
 
 ## Environments
 
-| | Control plane | CI/CD + image builds | GPU |
-|---|---|---|---|
-| dev | `personal-database` behind Cloudflare Tunnel | self-hosted runner on `lesbian` | RunPod Serverless |
-| prod | Hetzner VPS | `lesbian` | RunPod Serverless |
+| | API + scheduler (+ dashboards) | Postgres | CI/CD | GPU workers |
+|---|---|---|---|---|
+| dev | self-hosted runner machine, behind Cloudflare Tunnel | separate dev database machine, private network only | GitHub-hosted (tests) + self-hosted runner (deploy) | RunPod Serverless |
+| prod | Hetzner VPS | Hetzner VPS | same | RunPod Serverless |
+
+The self-hosted runner never builds or runs CUDA/GPU code. The worker image is built separately
+(see `worker/README.md`).
 
 Configuration comes from the environment; see [`.env.example`](.env.example). Never commit `.env`.
 This repository is public: no secrets, hostnames of private machines or credentials in commits.
@@ -61,11 +64,15 @@ This repository is public: no secrets, hostnames of private machines or credenti
 ## CI/CD
 
 - `ci` (every push and pull request, GitHub-hosted): ruff, pytest, dev-stack smoke test.
-- `worker-image` (push to `main` or manual): builds `worker/Dockerfile` on the self-hosted runner and
-  pushes `ghcr.io/aaronx3011/runpod-render-worker:<git sha>`.
+- `deploy-control` (push to `main` touching the control plane, or manual): on the self-hosted runner,
+  builds `deploy/control/Dockerfile`, runs migrations and restarts the API + scheduler with
+  `deploy/control/compose.yaml`, waiting for `/healthz`. Needs `~/.config/runpod-render/control.env`
+  on that machine ([template](deploy/control/control.env.example)).
 - `runner-check` (manual): confirms the self-hosted runner works.
 
-Runner setup: copy `scripts/runner/` to the build machine and run `install-runner.sh` there (see its header).
+Dev Postgres: run `deploy/database/compose.yaml` by hand on the database machine (see its header).
+
+Runner setup: copy `scripts/runner/` to the runner machine and run `install-runner.sh` there (see its header).
 The self-hosted runner must never run pull request code; `job-guard.sh` refuses anything but `main`.
 
 ## Key rules
