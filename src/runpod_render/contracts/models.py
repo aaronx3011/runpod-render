@@ -10,20 +10,33 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
 SCHEMA_VERSION = 1
 
 # Hard limits enforced at submit time (decision #482). The worker re-checks them.
 MAX_WIDTH = 1344
 MAX_HEIGHT = 768
-# FastH3 (MiniMax-H3) only generates 5-15 s at 24 fps: FastVideo rejects fewer than 124 aligned frames.
-# The upper bound is ours (fasth3_pro6000.yaml), not the model's (362).
+# FastH3 (MiniMax-H3) generates 5-15 s at 24 fps on the causal-VAE grid `17 * n + 5`:
+# 124 frames (5.2 s) to 362 frames (15.1 s). FastVideo rejects anything off that grid.
 MIN_FRAMES = 124
-MAX_FRAMES = 124
+MAX_FRAMES = 362
+FRAMES_PER_CHUNK = 17
+FRAMES_REMAINDER = 5
 # FastVideo's MiniMax-H3 Ref2VA limits: 9 images, 3 videos, 3 audio clips, 12 in all.
 MAX_REFERENCES = 12
 MAX_REFERENCES_BY_TYPE = {"image": 9, "video": 3, "audio": 3}
+# A continuation clip (the end of an earlier render) is not a reference: at most one, outside the limits above.
+# FastVideo needs it at 24 fps with 5, 22 or 39 frames on the target canvas.
+MAX_CONTINUATIONS = 1
+CONTINUATION_FRAMES = (5, 22, 39)
+
+
+def aligned_frames(num_frames: int) -> int:
+    """Round up to the next frame count FastH3 accepts (`17 * n + 5`)."""
+    while num_frames % FRAMES_PER_CHUNK != FRAMES_REMAINDER:
+        num_frames += 1
+    return num_frames
 
 
 class _Strict(BaseModel):
@@ -67,7 +80,7 @@ class Stage(StrEnum):
 class ReferenceInput(_Strict):
     """An Omni reference (ordered). The worker downloads it from a presigned GET URL."""
 
-    media_type: Literal["image", "video", "audio"]
+    media_type: Literal["image", "video", "audio", "continuation"]
     url: HttpUrl
     sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     # MIME type of the bytes; the worker names the local file after it (decoders sniff by extension).
@@ -79,11 +92,19 @@ class RenderParams(_Strict):
     negative_prompt: Annotated[str, Field(max_length=4000)] = ""
     width: Annotated[int, Field(ge=64, le=MAX_WIDTH, multiple_of=16)] = MAX_WIDTH
     height: Annotated[int, Field(ge=64, le=MAX_HEIGHT, multiple_of=16)] = MAX_HEIGHT
-    num_frames: Annotated[int, Field(ge=MIN_FRAMES, le=MAX_FRAMES)] = MAX_FRAMES
+    num_frames: Annotated[int, Field(ge=MIN_FRAMES, le=MAX_FRAMES)] = MIN_FRAMES
     fps: Annotated[int, Field(ge=1, le=60)] = 24
     # None = the model contract's default (FastH3 t2v: 9 sigma points; Omni: contract num_inference_steps).
     num_inference_steps: Annotated[int, Field(ge=1, le=64)] | None = None
     seed: Annotated[int, Field(ge=0, le=2**32 - 1)] = 1000
+
+    @field_validator("num_frames")
+    @classmethod
+    def _on_frame_grid(cls, value: int) -> int:
+        if value % FRAMES_PER_CHUNK != FRAMES_REMAINDER:
+            raise ValueError(f"num_frames must be 17 * n + 5 (124, 141, ... 362); {value} is not, "
+                             f"use {aligned_frames(value)}")
+        return value
 
 
 # ---------------------------------------------------------------- control plane -> worker
@@ -108,7 +129,7 @@ class WorkerJobInput(_Strict):
     kind: JobKind
     model_revision: str  # pinned HF revision the endpoint caches; worker refuses a mismatch
     params: RenderParams
-    references: Annotated[list[ReferenceInput], Field(max_length=MAX_REFERENCES)] = []
+    references: Annotated[list[ReferenceInput], Field(max_length=MAX_REFERENCES + MAX_CONTINUATIONS)] = []
     upload: UploadTargets
     callback_base_url: HttpUrl  # e.g. https://render-dev.example.com/worker/v1
 
@@ -195,7 +216,7 @@ class SubmitJobRequest(_Strict):
     kind: JobKind
     params: RenderParams
     # Upload ids returned by POST /uploads (Omni only), in reference order.
-    reference_upload_ids: Annotated[list[str], Field(max_length=MAX_REFERENCES)] = []
+    reference_upload_ids: Annotated[list[str], Field(max_length=MAX_REFERENCES + MAX_CONTINUATIONS)] = []
 
 
 class JobView(_Strict):
@@ -226,7 +247,7 @@ class JobList(_Strict):
 class CreateUploadRequest(_Strict):
     """Reserve an Omni reference upload. The PUT body must hash to `sha256`."""
 
-    media_type: Literal["image", "video", "audio"]
+    media_type: Literal["image", "video", "audio", "continuation"]
     sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     content_type: Annotated[str, Field(min_length=1, max_length=200)] = "application/octet-stream"
 

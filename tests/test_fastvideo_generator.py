@@ -275,3 +275,15 @@ def test_entry_handler_runs_job_with_progress(monkeypatch, tmp_path, fake_fastvi
     assert out["ok"] is True
     assert [a for a, _, _ in world.calls][-1] == "complete"
     assert ("rp1", "rendering") in fake_runpod["progress"]
+
+
+def test_omni_request_passes_one_continuation_clip_last(tmp_path):
+    p = RenderParams(prompt="x", num_frames=158)
+    refs = [FetchedReference("image", tmp_path / "a.png"), FetchedReference("continuation", tmp_path / "c.mp4")]
+    req = fvg.omni_request(p, refs, tmp_path, None)
+    assert [r["media_type"] for r in req["inputs"]["references"]] == ["image", "continuation"]
+    assert req["sampling"]["num_frames"] == 158
+    with pytest.raises(InputError):
+        fvg.omni_request(p, [FetchedReference("continuation", tmp_path / "c.mp4")], tmp_path, None)
+    with pytest.raises(InputError):
+        fvg.omni_request(p, [refs[0], refs[1], refs[1]], tmp_path, None)

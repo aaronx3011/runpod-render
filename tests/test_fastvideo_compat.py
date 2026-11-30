@@ -119,6 +119,29 @@ def test_reference_validation(make_ctx):
     assert post(input_reference=img["image_url"]).status_code == 400
 
 
+def test_continuation_clip_goes_last_and_needs_a_reference(make_ctx):
+    ctx = make_ctx()
+    new_project(ctx, name="dv-test")
+    client = TestClient(create_compat_app(ctx, project_name="dv-test"))
+    img = {"image_url": data_url("image/png", PNG)}
+    clip = data_url("video/mp4", b"MP4-TAIL")
+
+    def post(**extra):
+        return client.post("/v1/videos", json={**BODY, "task": None, "num_frames": 158, **extra})
+
+    r = post(continuation_video=clip, image_reference=[img])
+    assert r.status_code == 200, r.text
+    with ctx.sessions() as s:
+        job = s.get(Job, r.json()["id"])
+        ups = [s.get(Upload, u) for u in job.reference_upload_ids]
+        assert job.kind == "omni" and job.params["num_frames"] == 158
+    assert [u.media_type for u in ups] == ["image", "continuation"]
+    assert post(continuation_video={"video_url": clip}, image_reference=[img] * 9).status_code == 200  # not counted
+    assert post(continuation_video=clip).status_code == 400  # needs a reference beside it
+    assert post(continuation_video=data_url("image/png", PNG), image_reference=[img]).status_code == 400
+    assert post(image_reference=[img], num_frames=160).status_code == 400  # off the 17n+5 grid
+
+
 def test_references_need_an_omni_endpoint(make_ctx):
     ctx = make_ctx(runpod_endpoint_omni="")
     new_project(ctx, name="dv-test")

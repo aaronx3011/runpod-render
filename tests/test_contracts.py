@@ -7,6 +7,7 @@ from runpod_render.contracts import (
     RenderParams,
     UploadTargets,
     WorkerJobInput,
+    aligned_frames,
     sign_attempt,
     verify_attempt,
 )
@@ -26,8 +27,12 @@ def test_token_roundtrip_and_tamper():
 
 
 def test_render_limits():
-    RenderParams(prompt="ok")
-    for bad in ({"width": 1360}, {"height": 770}, {"num_frames": 125}, {"num_frames": 123}, {"num_frames": 25}, {"width": 100}, {"prompt": ""}):
+    assert RenderParams(prompt="ok").num_frames == 124
+    for frames in (124, 141, 175, 243, 362):  # 5 s, 7.3 s, 10 s, 15 s: the 17n+5 grid
+        RenderParams(prompt="ok", num_frames=frames)
+    assert aligned_frames(168) == 175 and aligned_frames(360) == 362
+    for bad in ({"width": 1360}, {"height": 770}, {"num_frames": 125}, {"num_frames": 123}, {"num_frames": 25},
+                {"num_frames": 360}, {"num_frames": 379}, {"width": 100}, {"prompt": ""}):
         with pytest.raises(ValidationError):
             RenderParams(**{"prompt": "x", **bad})
 

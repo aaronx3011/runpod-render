@@ -44,7 +44,7 @@ log = logging.getLogger("runpod_render.worker")
 class FetchedReference:
     """A reference downloaded for this job, in job order."""
 
-    media_type: str  # image | video | audio
+    media_type: str  # image | video | audio | continuation
     path: Path
 
 
@@ -56,7 +56,7 @@ _SUFFIXES = {
     "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/flac": ".flac",
     "audio/ogg": ".ogg", "audio/webm": ".webm",
 }
-_DEFAULT_SUFFIX = {"image": ".png", "video": ".mp4", "audio": ".wav"}
+_DEFAULT_SUFFIX = {"image": ".png", "video": ".mp4", "audio": ".wav", "continuation": ".mp4"}
 
 
 def reference_suffix(media_type: str, content_type: str) -> str:

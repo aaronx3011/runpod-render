@@ -282,14 +282,19 @@ def omni_request(params: RenderParams, references: list[FetchedReference], out_d
                  model_dir: Path | None = None) -> dict[str, Any]:
     if not references:
         raise InputError("omni needs at least one reference")
-    if all(r.media_type == "audio" for r in references):
-        raise InputError("audio references need at least one image or video reference")
+    plain = [r for r in references if r.media_type != "continuation"]
+    if len(plain) < len(references) - 1:
+        raise InputError("at most one continuation clip")
+    if not plain or all(r.media_type == "audio" for r in plain):
+        raise InputError("Omni needs at least one image or video reference (audio and a continuation clip "
+                         "do not count)")
     steps = omni_contract(model_dir)["num_inference_steps"] if model_dir else 8
     if params.num_inference_steps not in (None, steps):
         raise InputError(f"FastH3 Omni runs the contract's {steps} fused blocks (got {params.num_inference_steps})")
     return {
         "prompt": params.prompt,
         "negative_prompt": params.negative_prompt,
+        # A `continuation` entry is the end of an earlier render; FastVideo regenerates it as the new video's start.
         "inputs": {"references": [{"source": str(r.path), "media_type": r.media_type} for r in references]},
         "sampling": {
             "height": params.height,

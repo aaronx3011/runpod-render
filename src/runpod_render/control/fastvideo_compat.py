@@ -8,6 +8,11 @@ Text to video goes to the t2v endpoint. A request with references (FastVideo's R
 goes to the Omni endpoint: the references are stored in object storage (deduplicated by content) and
 the worker fetches them. FastVideo reads images, then videos, then audio; we keep that order.
 
+A Ref2VA request may also carry `continuation_video` (a `data:video/...;base64` URL, or `{"video_url": ...}`):
+the last 5, 22 or 39 frames of an earlier render, at 24 fps on the target canvas, with its sound. The new video
+starts by regenerating those frames, so a shot continues in motion and sound instead of restarting from a still.
+`num_frames` counts the clip. It goes last in the reference list as media type `continuation`.
+
 Implements the subset that client uses:
   GET    /v1/model_info                -> {"served_model_name": COMPAT_MODEL_ID}
   POST   /v1/videos                    -> {"id", "status": "queued"}        (async jobs)
@@ -59,7 +64,7 @@ _REF_TASKS = {None, "ref2v", "ref2va"}
 _REFERENCE_FIELDS = (("image", "image_reference", "image_url"), ("video", "video_reference", "video_url"),
                      ("audio", "audio_reference", "audio_url"))
 # FastVideo request fields we do not serve; rejected instead of silently ignored.
-_UNSUPPORTED_FIELDS = ("input_reference", "reference_url", "video_url", "video_path", "continuation_video",
+_UNSUPPORTED_FIELDS = ("input_reference", "reference_url", "video_url", "video_path",
                        "draft_bundle", "image_urls", "video_urls", "audio_urls", "reference_images")
 MAX_REFERENCE_BYTES = 64 * 1024 * 1024
 
@@ -109,6 +114,14 @@ def parse_references(body: dict) -> list[tuple[str, str, bytes]]:
         raise service.ServiceError(f"at most {MAX_REFERENCES} references in all")
     if refs and all(r[0] == "audio" for r in refs):
         raise service.ServiceError("audio references need at least one image or video reference")
+    continuation = body.get("continuation_video")
+    if continuation:
+        if isinstance(continuation, dict):
+            continuation = continuation.get("video_url")
+        if not refs:
+            raise service.ServiceError("continuation_video needs at least one image or video reference beside it")
+        content_type, data = _decode_data_url(continuation, "video")
+        refs.append(("continuation", content_type, data))
     return refs
 
 
