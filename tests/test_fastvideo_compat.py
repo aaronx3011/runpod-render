@@ -1,9 +1,13 @@
 """FastVideo-compatible API: model_info, async job lifecycle, validation, project scoping."""
 
+import base64
+import hashlib
+
 from control_support import new_project
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
-from runpod_render.control.db import Job
+from runpod_render.control.db import Job, Upload
 from runpod_render.control.fastvideo_compat import create_compat_app
 
 BODY = {"model": "fasth3", "task": "t2va", "prompt": "a red fox in snow", "width": 832, "height": 480,
@@ -41,6 +45,7 @@ def test_async_job_lifecycle_and_validation(make_ctx):
     assert client.post("/v1/videos", json={**BODY, "num_frames": 25}).status_code == 400
     assert client.post("/v1/videos", json={**BODY, "task": "i2v"}).status_code == 400
     assert client.post("/v1/videos", json={**BODY, "image_urls": [{"image_url": "data:x"}]}).status_code == 400
+    assert client.post("/v1/videos", json={**BODY, "task": "ref2va"}).status_code == 400  # no references
     assert client.post("/v1/videos", json={**BODY, "model": "other"}).status_code == 400
     # cancel a queued one
     v2 = client.post("/v1/videos", json=BODY).json()["id"]
@@ -57,3 +62,67 @@ def test_jobs_of_other_projects_are_invisible(make_ctx):
     vid = a.post("/v1/videos", json=BODY).json()["id"]
     assert b.get(f"/v1/videos/{vid}").status_code == 404
     assert b.delete(f"/v1/videos/{vid}").status_code == 404
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"fake image bytes"
+WAV = b"RIFF....WAVEfmt fake audio"
+
+
+def data_url(mime: str, data: bytes) -> str:
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+
+def test_references_become_an_omni_job_in_fastvideo_order(make_ctx):
+    ctx = make_ctx()
+    new_project(ctx, name="dv-test")
+    client = TestClient(create_compat_app(ctx, project_name="dv-test"))
+    body = {**{k: v for k, v in BODY.items() if k != "task"},
+            "audio_reference": [{"audio_url": data_url("audio/wav", WAV)}],
+            "image_reference": [{"image_url": data_url("image/png", PNG)}]}
+    r = client.post("/v1/videos", json=body)
+    assert r.status_code == 200, r.text
+    vid = r.json()["id"]
+    with ctx.sessions() as s:
+        job = s.get(Job, vid)
+        assert job.kind == "omni" and len(job.reference_upload_ids) == 2
+        ups = [s.get(Upload, u) for u in job.reference_upload_ids]
+    # Images before audio, whatever the JSON key order.
+    assert [(u.media_type, u.content_type) for u in ups] == [("image", "image/png"), ("audio", "audio/wav")]
+    assert ups[0].sha256 == hashlib.sha256(PNG).hexdigest()
+    obj = ctx.storage.s3.get_object(Bucket=ctx.storage.bucket, Key=ups[0].object_key)
+    assert obj["Body"].read() == PNG
+    # The same reference in the next shot reuses the stored upload.
+    r2 = client.post("/v1/videos", json={**body, "task": "ref2va", "seed": 8})
+    assert r2.status_code == 200, r2.text
+    with ctx.sessions() as s:
+        assert s.get(Job, r2.json()["id"]).reference_upload_ids == job.reference_upload_ids
+        assert len(list(s.scalars(select(Upload)))) == 2
+
+
+def test_reference_validation(make_ctx):
+    ctx = make_ctx()
+    new_project(ctx, name="dv-test")
+    client = TestClient(create_compat_app(ctx, project_name="dv-test"))
+    img = {"image_url": data_url("image/png", PNG)}
+
+    def post(**extra):
+        return client.post("/v1/videos", json={**BODY, "task": None, **extra})
+
+    assert post(image_reference=img).status_code == 200  # a single object is accepted too
+    assert post(image_reference=[img], task="t2va").status_code == 400
+    assert post(audio_reference=[{"audio_url": data_url("audio/wav", WAV)}]).status_code == 400  # audio only
+    assert post(image_reference=[{"image_url": data_url("audio/wav", WAV)}]).status_code == 400  # wrong type
+    assert post(image_reference=[{"image_url": "https://example.com/a.png"}]).status_code == 400
+    assert post(image_reference=[{"image_url": "data:image/png;base64,@@@"}]).status_code == 400
+    assert post(image_reference=[{"file_id": "f"}]).status_code == 400
+    assert post(image_reference=[img] * 10).status_code == 400  # > 9 images
+    assert post(input_reference=img["image_url"]).status_code == 400
+
+
+def test_references_need_an_omni_endpoint(make_ctx):
+    ctx = make_ctx(runpod_endpoint_omni="")
+    new_project(ctx, name="dv-test")
+    client = TestClient(create_compat_app(ctx, project_name="dv-test"))
+    r = client.post("/v1/videos", json={**BODY, "task": None,
+                                        "image_reference": [{"image_url": data_url("image/png", PNG)}]})
+    assert r.status_code == 400 and "RUNPOD_ENDPOINT_OMNI" in r.json()["detail"]

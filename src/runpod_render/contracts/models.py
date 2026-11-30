@@ -21,7 +21,9 @@ MAX_HEIGHT = 768
 # The upper bound is ours (fasth3_pro6000.yaml), not the model's (362).
 MIN_FRAMES = 124
 MAX_FRAMES = 124
-MAX_REFERENCES = 8
+# FastVideo's MiniMax-H3 Ref2VA limits: 9 images, 3 videos, 3 audio clips, 12 in all.
+MAX_REFERENCES = 12
+MAX_REFERENCES_BY_TYPE = {"image": 9, "video": 3, "audio": 3}
 
 
 class _Strict(BaseModel):
@@ -68,6 +70,8 @@ class ReferenceInput(_Strict):
     media_type: Literal["image", "video", "audio"]
     url: HttpUrl
     sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    # MIME type of the bytes; the worker names the local file after it (decoders sniff by extension).
+    content_type: str = "application/octet-stream"
 
 
 class RenderParams(_Strict):

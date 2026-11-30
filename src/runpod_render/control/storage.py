@@ -57,6 +57,9 @@ class Storage:
         return self._presigner.generate_presigned_url(
             "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=ttl_s)
 
+    def put_bytes(self, key: str, data: bytes, content_type: str) -> None:
+        self.s3.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
+
     def head(self, key: str) -> ObjectInfo | None:
         try:
             r = self.s3.head_object(Bucket=self.bucket, Key=key)

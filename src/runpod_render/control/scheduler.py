@@ -94,7 +94,7 @@ def _build_input(ctx: Context, session: Session, job: Job, attempt: Attempt) -> 
         uploads = {u.id: u for u in session.scalars(select(Upload).where(Upload.id.in_(job.reference_upload_ids)))}
         for uid in job.reference_upload_ids:
             up = uploads[uid]
-            refs.append(ReferenceInput(media_type=up.media_type, sha256=up.sha256,
+            refs.append(ReferenceInput(media_type=up.media_type, sha256=up.sha256, content_type=up.content_type,
                                        url=ctx.storage.presign_get(up.object_key, s.presign_ttl_s)))
     prefix = attempt.output_prefix
     inp = WorkerJobInput(

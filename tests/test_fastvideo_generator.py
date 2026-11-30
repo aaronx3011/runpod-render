@@ -13,7 +13,7 @@ import pytest
 
 from runpod_render.contracts import JobKind, RenderParams
 from runpod_render.worker import fastvideo_generator as fvg
-from runpod_render.worker.runtime import InputError, WorkerRuntime
+from runpod_render.worker.runtime import FetchedReference, InputError, WorkerRuntime
 
 REV = "0123456789abcdef0123456789abcdef01234567"
 
@@ -87,7 +87,7 @@ def test_t2v_request_rejects_other_step_counts_and_references(tmp_path):
     with pytest.raises(InputError, match="num_inference_steps=9"):
         fvg.t2v_request(RenderParams(prompt="x", num_inference_steps=4), [], tmp_path)
     with pytest.raises(InputError, match="no references"):
-        fvg.t2v_request(RenderParams(prompt="x"), [tmp_path / "ref0"], tmp_path)
+        fvg.t2v_request(RenderParams(prompt="x"), [FetchedReference("image", tmp_path / "ref0.png")], tmp_path)
 
 
 def test_t2v_generator_config_matches_pro6000_yaml(tmp_path, monkeypatch):
@@ -147,13 +147,70 @@ def test_generator_loads_once_and_renders(tmp_path, fake_fastvideo, monkeypatch)
     assert len(fake_fastvideo.instances) == 1
 
 
-def test_generator_rejects_other_kind_and_omni(tmp_path, fake_fastvideo):
+def test_generator_rejects_other_kind(tmp_path, fake_fastvideo):
     make_cache(tmp_path)
     gen = fvg.FastVideoGenerator(hf_cache=str(tmp_path))
     with pytest.raises(InputError, match="serves t2v"):
         gen.generate("omni", RenderParams(prompt="x"), [], tmp_path)
-    with pytest.raises(NotImplementedError, match="#488"):
-        fvg.FastVideoGenerator(JobKind.OMNI, hf_cache=str(tmp_path))
+
+
+# ---------------------------------------------------------------- Omni (Ref2VA)
+
+OMNI_CONTRACT = {"model_type": "ref2va", "num_inference_steps": 8, "pdd_steps": 32}
+
+
+def make_omni_cache(root: Path) -> Path:
+    snap = fvg.repo_cache_dir(fvg.OMNI_MODEL_ID, root) / "snapshots" / REV
+    for name in (*fvg.OMNI_COMPONENTS, "transformer", "vae_decoder_nvfp4"):
+        (snap / name).mkdir(parents=True)
+    (snap / fvg.OMNI_DECODER).write_bytes(b"d")
+    (snap / "modular_model_index.json").write_text("{}")
+    (snap / fvg.OMNI_CONTRACT).write_text(json.dumps(OMNI_CONTRACT))
+    return snap
+
+
+def test_omni_composes_model_dir_and_renders_references(tmp_path, fake_fastvideo, monkeypatch):
+    for key in fvg.OMNI_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("FASTVIDEO_H3_VAE_NVFP4_DECODER", raising=False)
+    monkeypatch.setenv("OMNI_COMPOSED_DIR", str(tmp_path / "composed"))
+    snap = make_omni_cache(tmp_path / "hub")
+    gen = fvg.FastVideoGenerator(JobKind.OMNI, hf_cache=str(tmp_path / "hub"))
+    composed = tmp_path / "composed"
+    assert gen.model_dir == composed
+    # Every Ref2VA component is linked; the unused plain transformer is not.
+    assert {p.name for p in composed.iterdir()} == {*fvg.OMNI_COMPONENTS, fvg.OMNI_CONTRACT,
+                                                    "modular_model_index.json"}
+    assert (composed / "transformer_ref").resolve() == (snap / "transformer_ref").resolve()
+    cfg = fake_fastvideo.instances[0].config
+    assert cfg["model_path"] == str(composed)
+    assert cfg["pipeline"]["components"]["override_pipeline_cls_name"] == "MiniMaxH3Ref2VAModularPipeline"
+    assert cfg["pipeline"]["experimental"]["h3_vae_nvfp4_decoder"] == str((snap / fvg.OMNI_DECODER).resolve())
+    assert os.environ["FASTVIDEO_H3_VSA_FP4"] == "1"
+    assert os.environ["FASTVIDEO_H3_VAE_NVFP4_DECODER"] == str(snap / fvg.OMNI_DECODER)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    refs = [FetchedReference("image", work / "ref0.png"), FetchedReference("audio", work / "ref1.wav")]
+    gen.generate("omni", RenderParams(prompt="a fox", width=832, height=480), refs, work)
+    req = fake_fastvideo.instances[0].requests[0]
+    assert req["inputs"]["references"] == [{"source": str(work / "ref0.png"), "media_type": "image"},
+                                           {"source": str(work / "ref1.wav"), "media_type": "audio"}]
+    assert req["sampling"]["num_inference_steps"] == 8 and req["sampling"]["width"] == 832
+    # Composing twice (worker restart on the same host) is idempotent.
+    assert fvg.omni_model_dir(snap) == composed
+
+
+def test_omni_request_validation(tmp_path):
+    (tmp_path / fvg.OMNI_CONTRACT).write_text(json.dumps(OMNI_CONTRACT))
+    p = RenderParams(prompt="x")
+    with pytest.raises(InputError, match="at least one reference"):
+        fvg.omni_request(p, [], tmp_path, tmp_path)
+    with pytest.raises(InputError, match="image or video"):
+        fvg.omni_request(p, [FetchedReference("audio", tmp_path / "a.wav")], tmp_path, tmp_path)
+    with pytest.raises(InputError, match="8 fused blocks"):
+        fvg.omni_request(RenderParams(prompt="x", num_inference_steps=9),
+                         [FetchedReference("image", tmp_path / "a.png")], tmp_path, tmp_path)
 
 
 def test_generator_without_video_file_fails(tmp_path):

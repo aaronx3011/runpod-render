@@ -3,6 +3,11 @@
 
     python -m runpod_render.control compat-api --host 0.0.0.0 --port 8090
 
+Text to video goes to the t2v endpoint. A request with references (FastVideo's Ref2VA fields
+`image_reference` / `video_reference` / `audio_reference`, each `{"<type>_url": "data:<mime>;base64,..."}`)
+goes to the Omni endpoint: the references are stored in object storage (deduplicated by content) and
+the worker fetches them. FastVideo reads images, then videos, then audio; we keep that order.
+
 Implements the subset that client uses:
   GET    /v1/model_info                -> {"served_model_name": COMPAT_MODEL_ID}
   POST   /v1/videos                    -> {"id", "status": "queued"}        (async jobs)
@@ -16,16 +21,26 @@ project (COMPAT_PROJECT, by name). Bind it only to a private interface (e.g. the
 never behind the public reverse proxy.
 """
 
+import base64
+import binascii
 import logging
 import time
 import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from runpod_render.contracts import JobKind, JobStatus, RenderParams, SubmitJobRequest
+from runpod_render.contracts import (
+    MAX_REFERENCES,
+    MAX_REFERENCES_BY_TYPE,
+    JobKind,
+    JobStatus,
+    RenderParams,
+    SubmitJobRequest,
+)
 
 from . import scheduler, service
 from .context import Context
@@ -37,9 +52,64 @@ log = logging.getLogger("runpod_render.compat")
 _STATUS = {JobStatus.QUEUED.value: "queued", JobStatus.RUNNING.value: "in_progress",
            JobStatus.COMPLETED.value: "completed", JobStatus.FAILED.value: "failed",
            JobStatus.CANCELLED.value: "failed"}
-# FastVideo task names that mean "text to video" for the models we serve.
+# FastVideo task names for the models we serve (None: decided by whether references are present).
 _T2V_TASKS = {None, "t2v", "t2va"}
-_REFERENCE_FIELDS = ("image_urls", "video_urls", "audio_urls", "images", "videos", "audios", "reference_images")
+_REF_TASKS = {None, "ref2v", "ref2va"}
+# (media type, request field, URL key) in the order FastVideo's Ref2VA pipeline reads them.
+_REFERENCE_FIELDS = (("image", "image_reference", "image_url"), ("video", "video_reference", "video_url"),
+                     ("audio", "audio_reference", "audio_url"))
+# FastVideo request fields we do not serve; rejected instead of silently ignored.
+_UNSUPPORTED_FIELDS = ("input_reference", "reference_url", "video_url", "video_path", "continuation_video",
+                       "draft_bundle", "image_urls", "video_urls", "audio_urls", "reference_images")
+MAX_REFERENCE_BYTES = 64 * 1024 * 1024
+
+
+def _decode_data_url(value, media_type: str) -> tuple[str, bytes]:
+    """`data:<media_type>/<subtype>;base64,<payload>` -> (content type, bytes)."""
+    if not isinstance(value, str) or value[:5].lower() != "data:":
+        raise service.ServiceError(f"{media_type} references must be data:{media_type}/...;base64 URLs")
+    header, sep, payload = value.partition(",")
+    meta = header[5:].split(";")
+    content_type = meta[0].strip().lower()
+    if not sep or not content_type.startswith(f"{media_type}/") or "base64" not in (m.strip() for m in meta[1:]):
+        raise service.ServiceError(f"{media_type} references must be data:{media_type}/...;base64 URLs")
+    if len(payload) > MAX_REFERENCE_BYTES * 4 // 3 + 4:
+        raise service.ServiceError(f"a {media_type} reference is larger than {MAX_REFERENCE_BYTES >> 20} MiB")
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        raise service.ServiceError(f"a {media_type} reference is not valid base64") from None
+    if not data:
+        raise service.ServiceError(f"a {media_type} reference is empty")
+    return content_type, data
+
+
+def parse_references(body: dict) -> list[tuple[str, str, bytes]]:
+    """The request's references as (media type, content type, bytes), images then videos then audio."""
+    for field in _UNSUPPORTED_FIELDS:
+        if body.get(field):
+            raise service.ServiceError(f"{field} is not supported here; use image_reference, video_reference "
+                                       "or audio_reference with data: URLs")
+    refs: list[tuple[str, str, bytes]] = []
+    for media_type, field, key in _REFERENCE_FIELDS:
+        items = body.get(field)
+        if items is None:
+            continue
+        items = [items] if isinstance(items, dict) else items
+        if not isinstance(items, list):
+            raise service.ServiceError(f"{field} must be an object or a list of objects")
+        for item in items:
+            if not isinstance(item, dict) or key not in item:
+                raise service.ServiceError(f"each {field} entry needs {key} (file_id is not supported)")
+            refs.append((media_type, *_decode_data_url(item[key], media_type)))
+    for media_type, limit in MAX_REFERENCES_BY_TYPE.items():
+        if sum(r[0] == media_type for r in refs) > limit:
+            raise service.ServiceError(f"at most {limit} {media_type} references")
+    if len(refs) > MAX_REFERENCES:
+        raise service.ServiceError(f"at most {MAX_REFERENCES} references in all")
+    if refs and all(r[0] == "audio" for r in refs):
+        raise service.ServiceError("audio references need at least one image or video reference")
+    return refs
 
 
 def _err(status: int, message: str) -> JSONResponse:
@@ -81,11 +151,16 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
         return {"ok": True}
 
     def _submit(body: dict) -> str:
+        if not isinstance(body, dict):
+            raise service.ServiceError("the request body must be a JSON object")
         task = body.get("task")
-        if task not in _T2V_TASKS:
-            raise service.ServiceError(f"task {task!r} is not served here (text to video only)")
-        if any(body.get(f) for f in _REFERENCE_FIELDS):
-            raise service.ServiceError("references are not supported yet (text to video only)")
+        refs = parse_references(body)
+        if refs and task not in _REF_TASKS:
+            raise service.ServiceError(f"task {task!r} takes no references (use ref2va, or no task)")
+        if not refs and task not in _T2V_TASKS:
+            if task in _REF_TASKS:
+                raise service.ServiceError(f"task {task!r} needs at least one image or video reference")
+            raise service.ServiceError(f"task {task!r} is not served here (t2va and ref2va only)")
         if body.get("model") not in (None, model_id):
             raise service.ServiceError(f"this server serves {model_id}, not {body.get('model')}")
         try:
@@ -96,10 +171,17 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
         except ValidationError as exc:
             msgs = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors())
             raise service.ServiceError(f"invalid request: {msgs}") from None
-        req = SubmitJobRequest(operation_id=f"compat-{uuid.uuid4().hex}", kind=JobKind.T2V, params=params)
+        kind = JobKind.OMNI if refs else JobKind.T2V
         c = get_ctx()
+        if kind == JobKind.OMNI and not c.settings.runpod_endpoint_omni:
+            raise service.ServiceError("reference-to-video is not configured on this server (RUNPOD_ENDPOINT_OMNI)")
         with c.sessions.begin() as session:
-            job, _ = service.submit_job(session, c.storage, project(session), req)
+            proj = project(session)
+            upload_ids = [service.store_reference(session, c.storage, proj, media_type, content_type, data).id
+                          for media_type, content_type, data in refs]
+            req = SubmitJobRequest(operation_id=f"compat-{uuid.uuid4().hex}", kind=kind, params=params,
+                                   reference_upload_ids=upload_ids)
+            job, _ = service.submit_job(session, c.storage, proj, req)
             return job.id
 
     def _job(job_id: str) -> Job:
@@ -126,7 +208,8 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
 
     @app.post("/v1/videos")
     async def create_video(request: Request):
-        return {"id": _submit(await request.json()), "object": "video", "status": "queued", "model": model_id}
+        job_id = await run_in_threadpool(_submit, await request.json())
+        return {"id": job_id, "object": "video", "status": "queued", "model": model_id}
 
     @app.get("/v1/videos/{job_id}")
     def get_video(job_id: str):
@@ -156,7 +239,7 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
     async def create_video_sync(request: Request):
         import asyncio
 
-        job_id = _submit(await request.json())
+        job_id = await run_in_threadpool(_submit, await request.json())
         deadline = time.monotonic() + sync_timeout_s
         while time.monotonic() < deadline:
             job = _job(job_id)
