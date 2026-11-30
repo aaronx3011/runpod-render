@@ -21,11 +21,13 @@ class CountingGenerator(MockGenerator):
         super().__init__(model_revision="mock-rev", render_seconds=0.1)
         self.renders = 0
         self.lock = threading.Lock()
+        self.seen_refs = []
 
-    def generate(self, *a, **kw):
+    def generate(self, kind, params, references, out_dir):
         with self.lock:
             self.renders += 1
-        return super().generate(*a, **kw)
+            self.seen_refs.append([(r.media_type, r.path.suffix, r.path.read_bytes()) for r in references])
+        return super().generate(kind, params, references, out_dir)
 
 
 @pytest.fixture
@@ -148,3 +150,23 @@ def test_duplicate_delivery_renders_once(stack):
     httpx.post(f"{stack['rp']}/_faults", json={"duplicate_delivery": False})
     assert stack["gen"].renders == 1
     assert sorted(stack["claims"]) == [False, True]
+
+
+def test_omni_references_reach_the_worker_in_order(stack):
+    from runpod_render.control import service
+    from runpod_render.control.db import Project
+
+    ctx, api = stack["ctx"], stack["api"]
+    project, key = new_project(ctx)
+    with ctx.sessions.begin() as s:
+        proj = s.get(Project, project.id)
+        ids = [service.store_reference(s, ctx.storage, proj, "image", "image/jpeg", b"jpeg-bytes").id,
+               service.store_reference(s, ctx.storage, proj, "audio", "audio/wav", b"wav-bytes").id]
+    r = httpx.post(f"{api}/v1/jobs", headers={"Authorization": f"Bearer {key}"},
+                   json={"operation_id": "omni-1", "kind": "omni", "reference_upload_ids": ids,
+                         "params": {"prompt": "the character waves", "width": 832, "height": 480}})
+    assert r.status_code in (200, 201), r.text
+    done = drive_until(ctx, lambda: job_status(api, key, r.json()["id"])["status"] in ("completed", "failed") and
+                       job_status(api, key, r.json()["id"]))
+    assert done["status"] == "completed", done
+    assert stack["gen"].seen_refs == [[("image", ".jpg", b"jpeg-bytes"), ("audio", ".wav", b"wav-bytes")]]

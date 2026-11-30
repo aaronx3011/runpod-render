@@ -40,6 +40,29 @@ from runpod_render.contracts import (
 log = logging.getLogger("runpod_render.worker")
 
 
+@dataclass(frozen=True)
+class FetchedReference:
+    """A reference downloaded for this job, in job order."""
+
+    media_type: str  # image | video | audio
+    path: Path
+
+
+# File suffix by MIME type; FastVideo's media decoders go by extension. Unknown types fall back per media type.
+_SUFFIXES = {
+    "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif",
+    "image/bmp": ".bmp", "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+    "video/x-matroska": ".mkv", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/wave": ".wav",
+    "audio/mpeg": ".mp3", "audio/mp3": ".mp3", "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/flac": ".flac",
+    "audio/ogg": ".ogg", "audio/webm": ".webm",
+}
+_DEFAULT_SUFFIX = {"image": ".png", "video": ".mp4", "audio": ".wav"}
+
+
+def reference_suffix(media_type: str, content_type: str) -> str:
+    return _SUFFIXES.get(content_type.split(";")[0].strip().lower(), _DEFAULT_SUFFIX.get(media_type, ""))
+
+
 @dataclass
 class GenerationResult:
     video_path: Path
@@ -51,7 +74,8 @@ class Generator(Protocol):
     model_revision: str
     load_s: float  # seconds the model took to load at startup
 
-    def generate(self, kind: str, params: RenderParams, references: list[Path], out_dir: Path) -> GenerationResult: ...
+    def generate(self, kind: str, params: RenderParams, references: list[FetchedReference],
+                 out_dir: Path) -> GenerationResult: ...
 
 
 class InputError(Exception):
@@ -135,7 +159,8 @@ class WorkerRuntime:
             work = Path(tmp)
             self._stage(job, inp, Stage.FETCHING_INPUTS)
             t0 = time.monotonic()
-            refs = [self._fetch(ref, work / f"ref{i}") for i, ref in enumerate(inp.references)]
+            refs = [self._fetch(ref, work / f"ref{i}{reference_suffix(ref.media_type, ref.content_type)}")
+                    for i, ref in enumerate(inp.references)]
             fetch_s = time.monotonic() - t0
 
             self._stage(job, inp, Stage.RENDERING)
@@ -164,13 +189,13 @@ class WorkerRuntime:
         self._jobs_done += 1
         return {"ok": ack.ok, "reason": ack.reason, "video_sha256": video_sha}
 
-    def _fetch(self, ref: ReferenceInput, dest: Path) -> Path:
+    def _fetch(self, ref: ReferenceInput, dest: Path) -> FetchedReference:
         r = self.http.get(str(ref.url))
         r.raise_for_status()
         if hashlib.sha256(r.content).hexdigest() != ref.sha256:
             raise InputError("reference checksum mismatch")
         dest.write_bytes(r.content)
-        return dest
+        return FetchedReference(media_type=ref.media_type, path=dest)
 
     def _put(self, url: str, data: bytes, content_type: str) -> None:
         r = self.http.put(url, content=data, headers={"Content-Type": content_type})

@@ -18,10 +18,10 @@ from pathlib import Path
 
 import runpod
 
-from runpod_render.contracts import RenderParams
+from runpod_render.contracts import JobKind, RenderParams
 
 from .fastvideo_generator import from_env
-from .runtime import WorkerRuntime
+from .runtime import FetchedReference, WorkerRuntime
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -35,6 +35,19 @@ WARMUP_PARAMS = {
     "small": RenderParams(prompt="A calm lake at sunrise, gentle ripples.", width=512, height=320, num_frames=124),
     "full": RenderParams(prompt="A calm lake at sunrise, gentle ripples."),  # the production shape
 }
+
+
+def warmup_references(kind: JobKind, work: Path) -> list[FetchedReference]:
+    """Omni needs a reference even to warm up: a generated gradient image (no network, no bundled asset)."""
+    if kind != JobKind.OMNI:
+        return []
+    from PIL import Image  # installed with FastVideo
+
+    img = Image.new("RGB", (512, 320))
+    img.putdata([(x // 2, y * 255 // 320, 128) for y in range(320) for x in range(512)])
+    path = work / "warmup.png"
+    img.save(path)
+    return [FetchedReference("image", path)]
 
 
 def build_runtime() -> WorkerRuntime:
@@ -51,7 +64,8 @@ def warmup(rt: WorkerRuntime, mode: str | None) -> float | None:
     gen = rt.generator
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="rr-warmup-") as tmp:
-        gen.generate(gen.kind.value, WARMUP_PARAMS[mode], [], Path(tmp))
+        work = Path(tmp)
+        gen.generate(gen.kind.value, WARMUP_PARAMS[mode], warmup_references(gen.kind, work), work)
     took = time.monotonic() - t0
     log.info("warmup (%s) took %.1fs", mode, took)
     return took

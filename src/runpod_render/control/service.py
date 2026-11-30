@@ -81,6 +81,29 @@ def params_hash(req: SubmitJobRequest) -> str:
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def store_reference(session: Session, storage: Storage, project: Project, media_type: str, content_type: str,
+                    data: bytes) -> Upload:
+    """Store reference bytes as an upload (server side, for the FastVideo-compatible API).
+
+    The same bytes of the same media type in the same project reuse the earlier upload, so a scene
+    that sends its character sheet with every shot stores it once.
+    """
+    from .storage import upload_key
+
+    sha = hashlib.sha256(data).hexdigest()
+    existing = session.scalar(select(Upload).where(Upload.project_id == project.id, Upload.sha256 == sha,
+                                                   Upload.media_type == media_type).limit(1))
+    if existing is not None and storage.head(existing.object_key) is not None:
+        return existing
+    upload = Upload(id=new_id("upl"), project_id=project.id, media_type=media_type, content_type=content_type,
+                    sha256=sha, object_key="")
+    upload.object_key = upload_key(project.id, upload.id)
+    storage.put_bytes(upload.object_key, data, content_type)
+    session.add(upload)
+    session.flush()
+    return upload
+
+
 # ---------------------------------------------------------------- errors
 
 

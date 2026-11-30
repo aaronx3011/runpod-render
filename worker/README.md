@@ -31,7 +31,8 @@ update `KERNEL_WHEEL_SHA256`. A manual build is described in the header of `Dock
 
 | Env | Default | Meaning |
 |---|---|---|
-| `RENDER_KIND` | `t2v` | Which model this endpoint serves (`omni` lands in #488) |
+| `RENDER_KIND` | `t2v` | Which model this endpoint serves: `t2v` or `omni` (Ref2VA, references + prompt) |
+| `OMNI_COMPOSED_DIR` | `/tmp/fasth3-omni-composed` | Omni only: where the Ref2VA model directory of symlinks into the cache is composed |
 | `MODEL_ID` | per kind | HF repo id; t2v: `FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer` |
 | `HF_CACHE_ROOT` | `/runpod-volume/huggingface-cache/hub` | RunPod model-cache root (HF hub layout) |
 | `MODEL_REVISION` | unset | Snapshot to load. Unset: `refs/main`, else the only snapshot. Reported as `model_revision` and must equal the job's `model_revision` |
@@ -46,8 +47,15 @@ Baked-in Blackwell settings (from `cloud/vast_setup.sh` / `cloud/vast_omni.sh`):
 `FASTVIDEO_VSA_PTX_BLACKWELL=0`, `FASTVIDEO_FA4=0`, `FLASHINFER_CUDA_ARCH_LIST=12.0a`,
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `FASTVIDEO_H3_VAE_TILE_BATCH=8`.
 `FASTVIDEO_H3_ADALN_TABLE` is set at start to `<snapshot>/transformer/adaln_tables.pt` when that
-file exists. The Omni-only switches (`FASTVIDEO_H3_VSA_FP4*`, `FASTVIDEO_H3_GATE_CHUNK_ROWS`,
-`FASTVIDEO_MINIMAX_H3_FUSIONS`) belong on the Omni endpoint.
+file exists. With `RENDER_KIND=omni` the worker also sets the rtx-pro-6000 profile of FastVideo's
+`basic_fasth3_omniref_pdd.py` (`FASTVIDEO_H3_VSA_FP4*`, `FASTVIDEO_H3_GATE_CHUNK_ROWS`,
+`FASTVIDEO_MINIMAX_H3_FUSIONS`, `FASTVIDEO_H3_VAE_NVFP4_DECODER`), unless the endpoint sets them.
+
+Omni: the `FastVideo/FastH3-Omni-NVFP4-QAD` repo is complete (its own base model), so the endpoint caches
+only it. At start the worker links its Ref2VA components into `OMNI_COMPOSED_DIR` (leaving out the unused
+plain `transformer/`), runs the contract's 8 fused blocks, and passes the job's references in order as
+`inputs.references`. Omni jobs need at least one image or video reference; `WARMUP` renders with a
+generated image.
 
 t2v jobs must leave `num_inference_steps` unset or at 9 (eight DMD forwards on a nine-point grid);
 anything else fails as `invalid_input`, and t2v jobs with references are rejected.

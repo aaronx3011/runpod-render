@@ -4,10 +4,10 @@ One process serves one model (one RunPod endpoint per model). The model is loade
 at construction, from the RunPod model cache; `generate()` then maps each job's
 `RenderParams` onto a FastVideo `GenerationRequest`.
 
-Only text-to-video (FastH3 8-Step V2 NVFP4 Consumer) is implemented here. Omni (#488)
-plugs in through `MODEL_SPECS`: add a `ModelSpec` with its own `generator_config` and
-`build_request` (and whatever directory composition it needs) and select it with
-`RENDER_KIND=omni`.
+Two models, selected per endpoint with `RENDER_KIND`:
+- `t2v`: FastH3 8-Step V2 NVFP4 Consumer (text to video with audio).
+- `omni`: FastH3 Omni NVFP4 QAD (Ref2VA: ordered image/video/audio references + prompt to video
+  with audio). The repo is complete (it is its own base), so the RunPod model cache needs only it.
 
 FastVideo is imported lazily inside `FastVideoGenerator.__init__`, so this module imports
 on machines without FastVideo or a GPU (tests, the control plane).
@@ -15,6 +15,7 @@ on machines without FastVideo or a GPU (tests, the control plane).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -26,7 +27,7 @@ from typing import Any
 
 from runpod_render.contracts import JobKind, RenderParams
 
-from .runtime import GenerationResult, InputError
+from .runtime import FetchedReference, GenerationResult, InputError
 
 log = logging.getLogger("runpod_render.worker.fastvideo")
 
@@ -132,7 +133,8 @@ def t2v_generator_config(model_path: Path) -> dict[str, Any]:
     }
 
 
-def t2v_request(params: RenderParams, references: list[Path], out_dir: Path) -> dict[str, Any]:
+def t2v_request(params: RenderParams, references: list[FetchedReference], out_dir: Path,
+                model_dir: Path | None = None) -> dict[str, Any]:
     """A `GenerationRequest` mapping (FastVideo parses it with `parse_config`).
 
     Passing a mapping rather than the dataclass keeps unset fields "not explicit", so the
@@ -171,21 +173,159 @@ def t2v_env(snapshot: Path) -> dict[str, str]:
     return {"FASTVIDEO_H3_ADALN_TABLE": str(table)} if table.is_file() else {}
 
 
+# ---------------------------------------------------------------- Omni (Ref2VA)
+
+OMNI_CONTRACT = "fastvideo_inference.json"
+# What FastVideo's Ref2VA pipeline loads (examples/inference/basic/basic_fasth3_omniref_pdd.py). The repo also
+# carries a plain `transformer/` (40 GB) that Ref2VA never uses; the composed directory leaves it out.
+OMNI_COMPONENTS = ("transformer_ref", "scheduler", "audio_scheduler", "text_encoder", "tokenizer", "processor",
+                   "vae", "audio_vae")
+OMNI_MANIFESTS = ("modular_model_index.json", "model_index.json")
+OMNI_DECODER = "vae_decoder_nvfp4/decoder-nvfp4.safetensors"
+DEFAULT_OMNI_COMPOSED_DIR = "/tmp/fasth3-omni-composed"
+
+# The rtx-pro-6000 profile of basic_fasth3_omniref_pdd.py (= cloud/vast_omni.sh): FP4 sparse attention
+# with an FP8 dense prefix, as the QAD checkpoint was trained.
+OMNI_ENV = {
+    "FASTVIDEO_ATTENTION_BACKEND": "VIDEO_SPARSE_ATTN_H3",
+    "FASTVIDEO_H3_VSA_FP4": "1",
+    "FASTVIDEO_H3_VSA_FP4_PREFIX": "fp8",
+    "FASTVIDEO_H3_VSA_FP4_TWO_LEVEL_P": "1",
+    "FASTVIDEO_H3_VSA_FP4_K_SMOOTH": "1",
+    "FASTVIDEO_H3_GATE_CHUNK_ROWS": "8192",
+    "FASTVIDEO_MINIMAX_H3_FUSIONS": "all",
+    "FASTVIDEO_VSA_TRITON": "1",
+    "FASTVIDEO_VSA_PTX_BLACKWELL": "0",
+    "FASTVIDEO_FA4": "0",
+    "FASTVIDEO_H3_VAE_TILE_BATCH": "8",
+}
+
+
+def _link(destination: Path, source: Path) -> None:
+    if not source.exists():
+        raise SnapshotNotFound(f"Omni snapshot is missing {source.name} ({source})")
+    if destination.is_symlink() or destination.exists():
+        if destination.is_symlink() and destination.resolve() == source.resolve():
+            return
+        if destination.is_dir() and not destination.is_symlink():
+            shutil.rmtree(destination)
+        else:
+            destination.unlink()
+    destination.symlink_to(source, target_is_directory=source.is_dir())
+
+
+def omni_model_dir(snapshot: Path) -> Path:
+    """Compose the Ref2VA model directory: symlinks into the (read-only) cached snapshot."""
+    composed = Path(os.environ.get("OMNI_COMPOSED_DIR") or DEFAULT_OMNI_COMPOSED_DIR)
+    composed.mkdir(parents=True, exist_ok=True)
+    for name in (*OMNI_COMPONENTS, OMNI_CONTRACT):
+        _link(composed / name, snapshot / name)
+    manifest = next((m for m in OMNI_MANIFESTS if (snapshot / m).is_file()), None)
+    if manifest is None:
+        raise SnapshotNotFound(f"Omni snapshot {snapshot} has no {' or '.join(OMNI_MANIFESTS)}")
+    _link(composed / manifest, snapshot / manifest)
+    return composed
+
+
+def omni_contract(model_dir: Path) -> dict[str, Any]:
+    contract = json.loads((model_dir / OMNI_CONTRACT).read_text(encoding="utf-8"))
+    if contract.get("model_type") != "ref2va":
+        raise SnapshotNotFound(f"{model_dir / OMNI_CONTRACT} is not a Ref2VA contract")
+    return contract
+
+
+def omni_env(snapshot: Path) -> dict[str, str]:
+    env = dict(OMNI_ENV)
+    decoder = snapshot / OMNI_DECODER
+    if decoder.is_file():
+        env["FASTVIDEO_H3_VAE_NVFP4_DECODER"] = str(decoder)
+    return env
+
+
+def omni_generator_config(model_dir: Path) -> dict[str, Any]:
+    """`generator:` of cloud/fasth3_omni_pro6000.yaml: encoder, DiT and decoder all resident on 96 GB."""
+    experimental: dict[str, Any] = {
+        "attention_backend": "VIDEO_SPARSE_ATTN_H3",
+        "h3_vsa_fp4": {"enabled": True, "prefix_precision": "fp8", "two_level_p": True, "smooth_k": True},
+        "video_decode_backend": "h3-vae",
+        "h3_sequential_load": False,
+    }
+    decoder = (model_dir / "vae").resolve().parent / OMNI_DECODER
+    if decoder.is_file():
+        experimental["h3_vae_nvfp4_decoder"] = str(decoder)
+    return {
+        "model_path": str(model_dir),
+        "engine": {
+            "num_gpus": 1,
+            "use_fsdp_inference": False,
+            "quantization": {"transformer_quant": "NVFP4", "layer_profile": "h3_dit_vsa"},
+            "parallelism": {"tp_size": 1, "sp_size": 1},
+            "offload": {
+                "dit": False,
+                "dit_layerwise": False,
+                "text_encoder": _env_bool("OFFLOAD_TEXT_ENCODER", False),  # OOM fallback: true
+                "vae": _env_bool("OFFLOAD_VAE", False),
+                "pin_cpu_memory": True,
+                "lazy_module_load": False,
+            },
+        },
+        "pipeline": {
+            "workload_type": "i2v",
+            "components": {"override_pipeline_cls_name": "MiniMaxH3Ref2VAModularPipeline"},
+            "vae_tiling": True,
+            "experimental": experimental,
+        },
+    }
+
+
+def omni_request(params: RenderParams, references: list[FetchedReference], out_dir: Path,
+                 model_dir: Path | None = None) -> dict[str, Any]:
+    if not references:
+        raise InputError("omni needs at least one reference")
+    if all(r.media_type == "audio" for r in references):
+        raise InputError("audio references need at least one image or video reference")
+    steps = omni_contract(model_dir)["num_inference_steps"] if model_dir else 8
+    if params.num_inference_steps not in (None, steps):
+        raise InputError(f"FastH3 Omni runs the contract's {steps} fused blocks (got {params.num_inference_steps})")
+    return {
+        "prompt": params.prompt,
+        "negative_prompt": params.negative_prompt,
+        "inputs": {"references": [{"source": str(r.path), "media_type": r.media_type} for r in references]},
+        "sampling": {
+            "height": params.height,
+            "width": params.width,
+            "num_frames": params.num_frames,
+            "fps": params.fps,
+            "num_inference_steps": steps,
+            "guidance_scale": 1.0,
+            "batch_cfg": False,
+            "seed": params.seed,
+        },
+        "output": {
+            "output_path": str(out_dir),
+            "output_video_name": "video",
+            "save_video": True,
+            "return_frames": False,
+        },
+    }
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     kind: JobKind
     model_id: str
     generator_config: Callable[[Path], dict[str, Any]]
-    build_request: Callable[[RenderParams, list[Path], Path], dict[str, Any]]
+    build_request: Callable[[RenderParams, list[FetchedReference], Path, Path], dict[str, Any]]
     snapshot_env: Callable[[Path], dict[str, str]] = lambda _snapshot: {}
+    # Turns the cached snapshot into the directory FastVideo loads (default: the snapshot itself).
+    model_dir: Callable[[Path], Path] = lambda snapshot: snapshot
 
 
 MODEL_SPECS: dict[JobKind, ModelSpec] = {
     JobKind.T2V: ModelSpec(kind=JobKind.T2V, model_id=T2V_MODEL_ID, generator_config=t2v_generator_config,
                            build_request=t2v_request, snapshot_env=t2v_env),
-    # JobKind.OMNI: #488. Needs the composed model directory (see cloud/vast_omni.sh /
-    # FastVideo examples/inference/basic/basic_fasth3_omniref_pdd.py), the Ref2VA pipeline
-    # override, the h3_vsa_fp4 settings and references mapped to `inputs.references`.
+    JobKind.OMNI: ModelSpec(kind=JobKind.OMNI, model_id=OMNI_MODEL_ID, generator_config=omni_generator_config,
+                            build_request=omni_request, snapshot_env=omni_env, model_dir=omni_model_dir),
 }
 
 
@@ -205,7 +345,7 @@ class FastVideoGenerator:
                  video_generator_factory: Callable[[dict[str, Any]], Any] | None = None) -> None:
         kind = JobKind(kind)
         if kind not in MODEL_SPECS:
-            raise NotImplementedError(f"no FastVideo generator for kind {kind.value!r} yet (Omni is #488)")
+            raise NotImplementedError(f"no FastVideo generator for kind {kind.value!r}")
         self.spec = MODEL_SPECS[kind]
         self.kind = kind
         self.snapshot = find_snapshot(model_id or self.spec.model_id, hf_cache=hf_cache, revision=revision,
@@ -215,7 +355,8 @@ class FastVideoGenerator:
         for key, value in self.spec.snapshot_env(self.snapshot.path).items():
             os.environ.setdefault(key, value)  # an explicit env var wins
 
-        config = self.spec.generator_config(self.snapshot.path)
+        self.model_dir = self.spec.model_dir(self.snapshot.path)
+        config = self.spec.generator_config(self.model_dir)
         factory = video_generator_factory or _default_factory
         log.info("loading %s @ %s from %s", self.spec.model_id, self.model_revision, self.snapshot.path)
         t0 = time.monotonic()
@@ -223,10 +364,11 @@ class FastVideoGenerator:
         self.load_s = time.monotonic() - t0
         log.info("model loaded in %.1fs", self.load_s)
 
-    def generate(self, kind: str, params: RenderParams, references: list[Path], out_dir: Path) -> GenerationResult:
+    def generate(self, kind: str, params: RenderParams, references: list[FetchedReference],
+                 out_dir: Path) -> GenerationResult:
         if JobKind(kind) != self.kind:
             raise InputError(f"this endpoint serves {self.kind.value}, job is {kind}")
-        request = self.spec.build_request(params, references, out_dir)
+        request = self.spec.build_request(params, references, out_dir, self.model_dir)
         t0 = time.monotonic()
         result = self._vg.generate(request)
         render_s = time.monotonic() - t0
