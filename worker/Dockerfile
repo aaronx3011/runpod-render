@@ -72,8 +72,9 @@ COPY pyproject.toml README.md /src/runpod-render/
 COPY src /src/runpod-render/src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --constraint /etc/torch-constraints.txt "/src/runpod-render[worker]" \
-    && python -c "import importlib.util as u, torch, runpod_render.worker.runpod_entry; assert u.find_spec('fastvideo_kernel') and u.find_spec('fastvideo'); print('ok, torch', torch.__version__)"
-# (fastvideo_kernel itself is not imported here: its Triton kernels need a GPU at import time.)
+    && python -c "import importlib.util as u, torch, runpod, runpod_render.worker.fastvideo_generator, runpod_render.worker.runtime; assert all(u.find_spec(m) for m in ('fastvideo', 'fastvideo_kernel', 'runpod_render.worker.runpod_entry')); print('ok, torch', torch.__version__)"
+# (Not imported here: fastvideo_kernel needs a GPU at import time, and runpod_entry starts the worker,
+#  which needs the RunPod model cache.)
 
 ARG IMAGE_TAG=dev
 ENV IMAGE_TAG=${IMAGE_TAG} \
