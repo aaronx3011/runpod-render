@@ -37,7 +37,7 @@ jobs:
 
       - name: Read pins
         run: |
-          grep -E '^[A-Z_]+=' worker/pins.env >> "$GITHUB_ENV"
+          grep -E '^[A-Z][A-Z0-9_]*=' worker/pins.env >> "$GITHUB_ENV"
           . worker/pins.env
           [ -n "$KERNEL_WHEEL_SHA256" ] || { echo "::error::KERNEL_WHEEL_SHA256 is empty in worker/pins.env; run the kernel-wheel workflow first"; exit 1; }
 

@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
 
       - name: Read pins
-        run: grep -E '^[A-Z_]+=' worker/pins.env >> "$GITHUB_ENV"
+        run: grep -E '^[A-Z][A-Z0-9_]*=' worker/pins.env >> "$GITHUB_ENV"
 
       - name: Skip if the release already exists
         id: exists
