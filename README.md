@@ -55,8 +55,8 @@ docker compose -f devstack/compose.yaml --profile control run --rm smoke-full   
 | dev | self-hosted runner machine, behind Cloudflare Tunnel | separate dev database machine, private network only | GitHub-hosted (tests) + self-hosted runner (deploy) | RunPod Serverless |
 | prod | Hetzner VPS | Hetzner VPS | same | RunPod Serverless |
 
-The self-hosted runner never builds or runs CUDA/GPU code. The worker image is built separately
-(see `worker/README.md`).
+The self-hosted runner never builds or runs CUDA/GPU code. The worker image is built on GitHub-hosted
+runners (see `worker/README.md`).
 
 Configuration comes from the environment; see [`.env.example`](.env.example). Never commit `.env`.
 This repository is public: no secrets, hostnames of private machines or credentials in commits.
@@ -69,6 +69,11 @@ This repository is public: no secrets, hostnames of private machines or credenti
   `deploy/control/compose.yaml`, waiting for `/healthz`. Needs `~/.config/runpod-render/control.env`
   on that machine ([template](deploy/control/control.env.example)).
 - `runner-check` (manual): confirms the self-hosted runner works.
+- `kernel-wheel` (manual, GitHub-hosted): compiles `fastvideo-kernel` once for the FastVideo commit and GPU
+  arch in [`worker/pins.env`](worker/pins.env) and attaches the wheel to a GitHub release.
+- `worker-image` (push to `main` touching the worker, or manual; GitHub-hosted): thin build of
+  `worker/Dockerfile` on RunPod's PyTorch image plus that wheel, pushed as
+  `ghcr.io/aaronx3011/runpod-render-worker:<git sha>`.
 
 Dev Postgres: run `deploy/database/compose.yaml` by hand on the database machine (see its header).
 

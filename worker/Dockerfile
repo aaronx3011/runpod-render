@@ -1,105 +1,81 @@
 # syntax=docker/dockerfile:1.7
 #
 # RunPod Serverless GPU worker: FastVideo FastH3 on RTX PRO 6000 Blackwell (sm_120a), CUDA 13.0.
-# Build from the repository root (the context must contain pyproject.toml and src/):
 #
+# Thin image on top of RunPod's own PyTorch image (CUDA 13.0 devel, Python 3.12, torch 2.12.0):
+# RunPod hosts often have those layers cached, so a cold start mostly pulls only ours. The
+# fastvideo-kernel CUDA extension is NOT compiled here; it is downloaded from the GitHub release
+# built by .github/workflows/kernel-wheel.yml and checked against its sha256.
+#
+# Built by .github/workflows/worker-image.yml with the values in worker/pins.env. By hand, from the
+# repository root (no GPU needed):
+#
+#   set -a; . worker/pins.env; set +a
 #   docker buildx build -f worker/Dockerfile --platform linux/amd64 \
-#     --build-arg IMAGE_TAG=$(git rev-parse --short HEAD) --build-arg MAX_JOBS=4 -t runpod-render-worker .
+#     --build-arg BASE_IMAGE --build-arg FASTVIDEO_COMMIT --build-arg KERNEL_RELEASE \
+#     --build-arg KERNEL_WHEEL_SHA256 --build-arg IMAGE_TAG=$(git rev-parse --short HEAD) \
+#     -t runpod-render-worker .
 #
 # No model weights are baked in: the endpoint's RunPod model cache mounts them under
 # /runpod-volume/huggingface-cache/hub. See worker/README.md.
 
-ARG CUDA_VERSION=13.0.2
-ARG UBUNTU=ubuntu24.04
-ARG BUILD_IMAGE=nvidia/cuda:${CUDA_VERSION}-cudnn-devel-${UBUNTU}
-# The final stage keeps nvcc and the CUDA headers: FlashInfer (FLASHINFER_CUDA_ARCH_LIST) and the
-# CuTe DSL kernels JIT-compile for sm_120a at run time. A -cudnn-runtime base is smaller but has
-# no nvcc; only switch after a GPU run shows nothing JIT-compiles.
-ARG RUNTIME_IMAGE=nvidia/cuda:${CUDA_VERSION}-cudnn-devel-${UBUNTU}
-ARG UV_VERSION=0.13.10
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
 
-FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
-
-# ------------------------------------------------------------------ build
-FROM ${BUILD_IMAGE} AS build
-
-# FastVideo commit (hao-ai-lab/FastVideo). Bump deliberately; the kernel is built from this tree.
 ARG FASTVIDEO_REPO=https://github.com/hao-ai-lab/FastVideo.git
-ARG FASTVIDEO_COMMIT=5af9897e75007f9c5745f3446c18a4852c9c04a8
-# The build box has 15 GB RAM: each nvcc job on the CUTLASS sources can take 2-4 GB.
-ARG MAX_JOBS=4
-ARG TORCH_CUDA_ARCH_LIST=12.0a
-ARG TORCH_BACKEND=cu130
+ARG FASTVIDEO_COMMIT
+ARG KERNEL_REPO=aaronx3011/runpod-render
+ARG KERNEL_RELEASE
+ARG KERNEL_WHEEL_SHA256
 
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates build-essential \
-        python3.12 python3.12-dev python3.12-venv \
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    UV_SYSTEM_PYTHON=1 \
+    UV_BREAK_SYSTEM_PACKAGES=1 \
+    UV_PYTHON=/usr/bin/python3.12 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=uv /uv /uvx /usr/local/bin/
+# Never let a dependency replace the base image's torch stack (that would duplicate ~5 GB and
+# break the kernel, which is built against exactly this torch).
+RUN python - <<'PY' > /etc/torch-constraints.txt
+import importlib.metadata as m
+for p in ("torch", "torchvision", "torchaudio"):
+    print(f"{p}=={m.version(p)}")
+PY
 
-ENV VIRTUAL_ENV=/opt/venv \
-    PATH=/opt/venv/bin:/usr/local/cuda/bin:${PATH} \
-    CUDA_HOME=/usr/local/cuda \
-    CUDACXX=/usr/local/cuda/bin/nvcc \
-    UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_TORCH_BACKEND=${TORCH_BACKEND} \
-    TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
-    MAX_JOBS=${MAX_JOBS} \
-    CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
-RUN uv venv --python /usr/bin/python3.12 --seed ${VIRTUAL_ENV}
+# The kernel wheel from our GitHub release, verified.
+RUN test -n "${KERNEL_RELEASE}" && test -n "${KERNEL_WHEEL_SHA256}" \
+    || { echo "KERNEL_RELEASE / KERNEL_WHEEL_SHA256 not set: run the kernel-wheel workflow and update worker/pins.env"; exit 1; } \
+    && mkdir -p /tmp/wheels && cd /tmp/wheels \
+    && name=$(curl -fsSL "https://api.github.com/repos/${KERNEL_REPO}/releases/tags/${KERNEL_RELEASE}" \
+              | python -c 'import sys,json;print(next(a["name"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith(".whl")))') \
+    && curl -fsSL -o "${name}" "https://github.com/${KERNEL_REPO}/releases/download/${KERNEL_RELEASE}/${name}" \
+    && echo "${KERNEL_WHEEL_SHA256}  ${name}" | sha256sum -c -
 
-# The kernel build needs cusparse/cublas/cusolver headers (cuda-libraries-dev).
-RUN test -f ${CUDA_HOME}/include/cusparse.h || { echo "cusparse.h missing in the build image"; exit 1; }
-
-WORKDIR /src
-RUN git clone --filter=blob:none ${FASTVIDEO_REPO} FastVideo \
-    && git -C FastVideo checkout --detach ${FASTVIDEO_COMMIT} \
-    && git -C FastVideo submodule update --init --recursive --depth 1 \
-        fastvideo-kernel/include/cutlass fastvideo-kernel/include/tk
-
-# torch first: the kernel builds with --no-build-isolation against the torch it will run with.
+# FastVideo with the fasth3 extra, against that wheel. --no-sources-package keeps uv from building
+# the kernel again from its in-tree path source. The checkout is removed after a regular install.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install "torch==2.12.0" torchvision torchaudio setuptools wheel
+    git clone --filter=blob:none "${FASTVIDEO_REPO}" /tmp/FastVideo \
+    && git -C /tmp/FastVideo checkout --detach "${FASTVIDEO_COMMIT}" \
+    && uv pip install --constraint /etc/torch-constraints.txt --no-sources-package fastvideo-kernel \
+        /tmp/wheels/fastvideo_kernel-*.whl "/tmp/FastVideo[fasth3]" "huggingface_hub>=1.5,<2.0" \
+    && rm -rf /tmp/FastVideo /tmp/wheels \
+    && python -c "import importlib.metadata as m; print('fastvideo', m.version('fastvideo'), 'kernel', m.version('fastvideo-kernel'), 'torch', m.version('torch'))"
 
-# fastvideo-kernel from source for sm_120a only. build.sh honours an explicit TORCH_CUDA_ARCH_LIST
-# (no GPU probe), so this works on a GPU-less builder.
-WORKDIR /src/FastVideo/fastvideo-kernel
-RUN --mount=type=cache,target=/root/.cache/uv \
-    ./build.sh --wheel-dir /wheels
-WORKDIR /src
-
-# FastVideo with the fasth3 extra. --no-sources-package keeps uv from rebuilding the kernel from
-# its in-tree path source; naming the wheel built above (same version, 0.3.5) makes uv use it
-# rather than the PyPI build.
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --no-sources-package fastvideo-kernel /wheels/fastvideo_kernel-*.whl \
-        "./FastVideo[fasth3]" "huggingface_hub>=1.5,<2.0" \
-    && python -c "import importlib.metadata as m; print('fastvideo-kernel', m.version('fastvideo-kernel'))"
-
-# This repository, worker extra only.
+# This repository, worker extra only (last: changes most often).
 COPY pyproject.toml README.md /src/runpod-render/
 COPY src /src/runpod-render/src
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install "/src/runpod-render[worker]"
-
-# ------------------------------------------------------------------ runtime
-FROM ${RUNTIME_IMAGE} AS runtime
-
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates ffmpeg python3.12 \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=build /opt/venv /opt/venv
+    uv pip install --constraint /etc/torch-constraints.txt "/src/runpod-render[worker]" \
+    && python -c "import runpod_render.worker.runpod_entry, fastvideo_kernel, torch; print('imports ok, torch', torch.__version__)"
 
 ARG IMAGE_TAG=dev
 ENV IMAGE_TAG=${IMAGE_TAG} \
-    VIRTUAL_ENV=/opt/venv \
-    PATH=/opt/venv/bin:/usr/local/cuda/bin:${PATH} \
-    CUDA_HOME=/usr/local/cuda \
     PYTHONUNBUFFERED=1 \
     # Weights come only from the RunPod model cache; never download at run time.
     HF_HUB_OFFLINE=1 \
@@ -114,12 +90,12 @@ ENV IMAGE_TAG=${IMAGE_TAG} \
     FLASHINFER_CUDA_ARCH_LIST=12.0a \
     FASTVIDEO_H3_VAE_TILE_BATCH=8
 # The rest of cloud/vast_omni.sh's profile (FASTVIDEO_H3_VSA_FP4*, FASTVIDEO_H3_GATE_CHUNK_ROWS,
-# FASTVIDEO_MINIMAX_H3_FUSIONS=all) is set on the Omni endpoint (#488), not here: the t2v recipe in
-# cloud/vast_setup.sh was run without them and they change which kernels t2v uses.
+# FASTVIDEO_MINIMAX_H3_FUSIONS=all) is set on the Omni endpoint (#488), not here.
 # FASTVIDEO_H3_ADALN_TABLE is set at start-up to <snapshot>/transformer/adaln_tables.pt when present.
 
 LABEL org.opencontainers.image.source="https://github.com/aaronx3011/runpod-render" \
       org.opencontainers.image.revision="${IMAGE_TAG}"
 
 WORKDIR /app
+# The base image's entrypoint (nvidia_entrypoint.sh) stays; replace its CMD (/start.sh: ssh/jupyter).
 CMD ["python", "-m", "runpod_render.worker.runpod_entry"]
