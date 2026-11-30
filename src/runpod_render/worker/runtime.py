@@ -58,6 +58,16 @@ class InputError(Exception):
     """Bad job input; not retryable."""
 
 
+def clip_message(message: str, limit: int = 2000) -> str:
+    """Fit an error into `limit` chars keeping both ends: libraries such as FastVideo wrap the
+    original traceback inside the message, so the root cause is at the end."""
+    if len(message) <= limit:
+        return message
+    head = message[:400]
+    marker = "\n[... clipped ...]\n"
+    return head + marker + message[-(limit - len(head) - len(marker)):]
+
+
 class WorkerRuntime:
     def __init__(
         self,
@@ -105,13 +115,15 @@ class WorkerRuntime:
             self._fail(inp, "invalid_input", str(exc), retryable=False)
             return {"ok": False, "error": "invalid_input"}
         except Exception as exc:  # report, then let RunPod mark the job failed too
+            log.exception("attempt %s failed", inp.attempt_id)  # full traceback in the worker log
             kind = "oom" if "out of memory" in str(exc).lower() else "internal"
             self._fail(inp, kind, f"{type(exc).__name__}: {exc}", retryable=kind != "oom")
             raise
 
     def _fail(self, inp: WorkerJobInput, error_type: str, message: str, retryable: bool) -> None:
         try:
-            self._post(inp, "fail", FailRequest(error_type=error_type, message=message[:2000], retryable=retryable))
+            self._post(inp, "fail", FailRequest(error_type=error_type, message=clip_message(message),
+                                                retryable=retryable))
         except httpx.HTTPError as exc:
             log.error("fail callback failed: %s", exc)
 

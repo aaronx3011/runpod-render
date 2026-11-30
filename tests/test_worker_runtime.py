@@ -87,3 +87,14 @@ def test_generator_crash_reports_and_raises():
         rt.handle({"id": "rp1", "input": make_input()})
     fail = next(b for a, b, _ in world.calls if a == "fail")
     assert fail["error_type"] == "oom" and fail["retryable"] is False
+
+
+def test_clip_message_keeps_root_cause():
+    from runpod_render.worker.runtime import clip_message
+
+    msg = "RuntimeError: Forward execution thread failed.\n" + "frame\n" * 1000 + "ValueError: the real cause"
+    out = clip_message(msg)
+    assert len(out) <= 2000
+    assert out.startswith("RuntimeError: Forward execution thread failed.")
+    assert out.endswith("ValueError: the real cause")
+    assert clip_message("short") == "short"
