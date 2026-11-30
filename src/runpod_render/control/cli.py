@@ -3,6 +3,7 @@
     python -m runpod_render.control migrate
     python -m runpod_render.control create-project NAME [--max-active 1]   # prints the API key once
     python -m runpod_render.control api [--host 127.0.0.1] [--port 8080]
+    python -m runpod_render.control compat-api [--port 8090]                # FastVideo-style API, no auth
     python -m runpod_render.control scheduler
     python -m runpod_render.control ensure-bucket                          # local S3 only
 """
@@ -40,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = sub.add_parser("api", help="run the HTTP API")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
+    cp2 = sub.add_parser("compat-api", help="run the FastVideo-compatible API (no auth: private interfaces only)")
+    cp2.add_argument("--host", default="127.0.0.1")
+    cp2.add_argument("--port", type=int, default=8090)
     sub.add_parser("scheduler", help="run the scheduler + reconciler (single active instance)")
     sub.add_parser("ensure-bucket", help="create the S3 bucket if missing (local stacks only)")
     args = p.parse_args(argv)
@@ -68,6 +72,12 @@ def main(argv: list[str] | None = None) -> int:
         from .context import Context
         logging.getLogger("uvicorn.access").addFilter(_RedactWebhookSecret())
         uvicorn.run(create_app(Context.build(settings)), host=args.host, port=args.port, log_config=None)
+    elif args.cmd == "compat-api":
+        import uvicorn
+
+        from .context import Context
+        from .fastvideo_compat import create_compat_app
+        uvicorn.run(create_compat_app(Context.build(settings)), host=args.host, port=args.port, log_config=None)
     elif args.cmd == "scheduler":
         from .context import Context
         from .scheduler import Scheduler
