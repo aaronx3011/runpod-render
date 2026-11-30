@@ -87,6 +87,9 @@ class StubRunPod:
     def status(self, endpoint_id, runpod_job_id):
         return self.statuses.get(runpod_job_id)
 
+    def health(self, endpoint_id):
+        return {"jobs": {"inQueue": len(self.runs), "inProgress": 0}, "workers": {"idle": 0, "running": 0}}
+
     def cancel(self, endpoint_id, runpod_job_id):
         self.cancels.append(runpod_job_id)
 

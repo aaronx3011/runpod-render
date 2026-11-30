@@ -88,6 +88,13 @@ class RunPodClient:
             raise RunPodError(f"/status returned {r.status_code}")
         return r.json()
 
+    def health(self, endpoint_id: str) -> dict:
+        """Queue and worker counts for an endpoint (RunPod /health)."""
+        r = self.http.get(f"{self.base}/{endpoint_id}/health")
+        if r.status_code >= 400:
+            raise RunPodError(f"/health returned {r.status_code}")
+        return r.json()
+
     def cancel(self, endpoint_id: str, runpod_job_id: str) -> None:
         r = self.http.post(f"{self.base}/{endpoint_id}/cancel/{runpod_job_id}")
         if r.status_code >= 400 and r.status_code != 404:

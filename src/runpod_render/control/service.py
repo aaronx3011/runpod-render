@@ -255,6 +255,12 @@ def progress(session: Session, settings: Settings, attempt_id: str, token: str,
     _job, attempt = load_fenced(session, settings, attempt_id, token)
     if attempt.status != AttemptStatus.RUNNING.value:
         raise Conflict(f"attempt is {attempt.status}")
+    if attempt.stage != stage.value:  # first time in this stage: keep when it started (dashboard timeline)
+        # New dicts at both levels: mutating the nested one in place would also change SQLAlchemy's
+        # snapshot of the old value, so the JSON column would look unchanged and not be saved.
+        t = dict(attempt.timings or {})
+        t["stage_at"] = {**t.get("stage_at", {}), stage.value: utcnow().isoformat()}
+        attempt.timings = t
     attempt.stage = stage.value
     attempt.progress = fraction
     attempt.lease_expires_at = utcnow() + timedelta(seconds=settings.lease_s)

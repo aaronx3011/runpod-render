@@ -31,6 +31,8 @@ class Settings:
     s3_secret_access_key: str | None = None
     runpod_api_base: str = "https://api.runpod.ai"
     runpod_api_key: str = ""
+    # RunPod management API (worker logs for the dashboard); empty disables log streaming.
+    runpod_mgmt_base: str = "https://api.runpod.io"
     runpod_endpoint_t2v: str = ""
     runpod_endpoint_omni: str = ""
     runpod_webhook_secret: str = ""
@@ -80,6 +82,7 @@ class Settings:
             "s3_secret_access_key": _env("S3_SECRET_ACCESS_KEY"),
             "runpod_api_base": _env("RUNPOD_API_BASE", "https://api.runpod.ai"),
             "runpod_api_key": _env("RUNPOD_API_KEY", ""),
+            "runpod_mgmt_base": _env("RUNPOD_MGMT_BASE", "https://api.runpod.io"),
             "runpod_endpoint_t2v": _env("RUNPOD_ENDPOINT_T2V", ""),
             "runpod_endpoint_omni": _env("RUNPOD_ENDPOINT_OMNI", ""),
             "runpod_webhook_secret": _env("RUNPOD_WEBHOOK_SECRET", ""),
