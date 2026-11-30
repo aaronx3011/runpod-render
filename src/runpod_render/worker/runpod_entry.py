@@ -28,7 +28,7 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
 log = logging.getLogger("runpod_render.worker.entry")
 
 WARMUP_PARAMS = {
-    "small": RenderParams(prompt="A calm lake at sunrise, gentle ripples.", width=512, height=320, num_frames=25),
+    "small": RenderParams(prompt="A calm lake at sunrise, gentle ripples.", width=512, height=320, num_frames=124),
     "full": RenderParams(prompt="A calm lake at sunrise, gentle ripples."),  # the production shape
 }
 

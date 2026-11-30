@@ -27,7 +27,7 @@ def test_token_roundtrip_and_tamper():
 
 def test_render_limits():
     RenderParams(prompt="ok")
-    for bad in ({"width": 1360}, {"height": 770}, {"num_frames": 125}, {"width": 100}, {"prompt": ""}):
+    for bad in ({"width": 1360}, {"height": 770}, {"num_frames": 125}, {"num_frames": 123}, {"num_frames": 25}, {"width": 100}, {"prompt": ""}):
         with pytest.raises(ValidationError):
             RenderParams(**{"prompt": "x", **bad})
 

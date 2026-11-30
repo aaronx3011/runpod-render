@@ -65,7 +65,7 @@ def job_status(api, key, job_id):
 def submit(api, key, op, **params):
     r = httpx.post(f"{api}/v1/jobs", headers={"Authorization": f"Bearer {key}"},
                    json={"operation_id": op, "kind": "t2v",
-                         "params": {"prompt": "a lighthouse at dusk", "num_frames": 8, "width": 320, "height": 192,
+                         "params": {"prompt": "a lighthouse at dusk", "num_frames": 124, "width": 320, "height": 192,
                                     **params}})
     assert r.status_code in (200, 201), r.text
     return r.json()
