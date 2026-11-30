@@ -26,6 +26,10 @@ from .runtime import WorkerRuntime
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("runpod_render.worker.entry")
+# httpx logs every request URL at INFO, which would put presigned R2 URLs (with signatures) into the
+# RunPod worker log. Keep it to warnings.
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 WARMUP_PARAMS = {
     "small": RenderParams(prompt="A calm lake at sunrise, gentle ripples.", width=512, height=320, num_frames=124),

@@ -44,6 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("ensure-bucket", help="create the S3 bucket if missing (local stacks only)")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    for noisy in ("httpx", "httpcore"):  # one line per RunPod/S3 call; URLs can carry signatures
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     settings = Settings.from_env()
 
     if args.cmd == "migrate":
