@@ -55,7 +55,8 @@ jobs:
 
       - name: Build
         run: |
-          docker build --pull -f deploy/control/Dockerfile \
+          # Host networking: downloads over the machine's VPN-routed bridge time out (MTU).
+          docker build --pull --network host -f deploy/control/Dockerfile \
             --build-arg "IMAGE_TAG=$GITHUB_SHA" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:$GITHUB_SHA" .
