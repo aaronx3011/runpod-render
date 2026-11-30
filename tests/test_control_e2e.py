@@ -85,6 +85,11 @@ def test_end_to_end_completed_and_downloadable(stack):
     manifest = httpx.get(dl["manifest_url"]).json()
     assert manifest["job_id"] == job["id"] and manifest["video_sha256"] == dl["video_sha256"]
     assert stack["gen"].renders == 1
+    # Every stage the worker reported has a start time (dashboard timeline).
+    from runpod_render.control.db import Attempt, Job
+    with ctx.sessions() as s:
+        att = s.get(Attempt, s.get(Job, job["id"]).current_attempt_id)
+        assert set(att.timings["stage_at"]) == {"fetching_inputs", "rendering", "uploading"}
     # Duplicate submit after completion returns the same completed job.
     assert submit(api, key, "e2e-1")["status"] == "completed"
 

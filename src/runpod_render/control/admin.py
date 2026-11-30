@@ -5,16 +5,20 @@ The dashboard HTML itself is public and holds no data; it asks for the key and c
 """
 
 import hmac
+import threading
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from importlib.resources import files
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, FastAPI, Header, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from runpod_render.contracts import JobStatus
+from runpod_render.contracts import JobKind, JobStatus
 
 from . import service
 from .context import Context
@@ -119,6 +123,60 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
         current = next((a for a in attempts if a.id == job.current_attempt_id), None)
         return {"job": _job(job, project.name if project else None, current),
                 "attempts": [_attempt(a) for a in attempts]}
+
+    health_cache: dict = {"at": 0.0, "data": None}
+    health_lock = threading.Lock()
+
+    @app.get("/admin/v1/runpod", dependencies=[Admin])
+    def runpod_status(c: Ctx):
+        """Live queue/worker counts per configured endpoint, cached for 5 s (the dashboard polls)."""
+        with health_lock:
+            if health_cache["data"] is not None and time.monotonic() - health_cache["at"] < 5:
+                return health_cache["data"]
+            out = {}
+            configured = {k: (c.settings.runpod_endpoint_t2v if k == JobKind.T2V else c.settings.runpod_endpoint_omni)
+                          for k in JobKind}
+            for kind, ep in configured.items():
+                if not ep:
+                    continue
+                try:
+                    out[kind.value] = {"endpoint_id": ep, "health": c.runpod.health(ep)}
+                except Exception as exc:  # noqa: BLE001 - show the failure instead of breaking the page
+                    out[kind.value] = {"endpoint_id": ep, "error": f"{type(exc).__name__}: {exc}"[:300]}
+            data = {"checked_at": datetime.now(UTC).isoformat(), "endpoints": out}
+            health_cache.update(at=time.monotonic(), data=data)
+            return data
+
+    @app.get("/admin/v1/jobs/{job_id}/logs", dependencies=[Admin])
+    def job_logs(job_id: str, session: Db, c: Ctx):
+        """Live container log of the worker running the job's current attempt (Server-Sent Events,
+        proxied from RunPod). RunPod drops a worker's logs when the worker stops."""
+        job = session.get(Job, job_id)
+        if job is None:
+            raise service.NotFound("job not found")
+        att = session.get(Attempt, job.current_attempt_id) if job.current_attempt_id else None
+        base, key = c.settings.runpod_mgmt_base.rstrip("/"), c.settings.runpod_api_key
+        if att is None or not att.worker_id:
+            raise service.Conflict("no worker has picked up this job yet")
+        if not base or not key:
+            raise service.NotFound("worker logs are not available in this environment")
+        url = f"{base}/v2/serverless/{att.runpod_endpoint}/workers/{att.worker_id}/logs"
+
+        def stream() -> Iterator[bytes]:
+            yield f"event: worker\ndata: {att.worker_id}\n\n".encode()
+            try:
+                with httpx.stream("GET", url, params={"source": "container"},
+                                  headers={"Authorization": f"Bearer {key}"},
+                                  timeout=httpx.Timeout(10.0, read=None)) as r:
+                    if r.status_code >= 400:
+                        yield f"event: error\ndata: RunPod returned {r.status_code}\n\n".encode()
+                        return
+                    yield from r.iter_bytes()
+            except httpx.HTTPError as exc:
+                yield f"event: error\ndata: {type(exc).__name__}\n\n".encode()
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @app.get("/admin/v1/jobs/{job_id}/download", dependencies=[Admin])
     def job_download(job_id: str, session: Db, c: Ctx):
