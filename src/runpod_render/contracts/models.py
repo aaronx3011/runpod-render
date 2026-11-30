@@ -17,6 +17,9 @@ SCHEMA_VERSION = 1
 # Hard limits enforced at submit time (decision #482). The worker re-checks them.
 MAX_WIDTH = 1344
 MAX_HEIGHT = 768
+# FastH3 (MiniMax-H3) only generates 5-15 s at 24 fps: FastVideo rejects fewer than 124 aligned frames.
+# The upper bound is ours (fasth3_pro6000.yaml), not the model's (362).
+MIN_FRAMES = 124
 MAX_FRAMES = 124
 MAX_REFERENCES = 8
 
@@ -72,7 +75,7 @@ class RenderParams(_Strict):
     negative_prompt: Annotated[str, Field(max_length=4000)] = ""
     width: Annotated[int, Field(ge=64, le=MAX_WIDTH, multiple_of=16)] = MAX_WIDTH
     height: Annotated[int, Field(ge=64, le=MAX_HEIGHT, multiple_of=16)] = MAX_HEIGHT
-    num_frames: Annotated[int, Field(ge=1, le=MAX_FRAMES)] = MAX_FRAMES
+    num_frames: Annotated[int, Field(ge=MIN_FRAMES, le=MAX_FRAMES)] = MAX_FRAMES
     fps: Annotated[int, Field(ge=1, le=60)] = 24
     # None = the model contract's default (FastH3 t2v: 9 sigma points; Omni: contract num_inference_steps).
     num_inference_steps: Annotated[int, Field(ge=1, le=64)] | None = None

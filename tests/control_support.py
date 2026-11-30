@@ -183,7 +183,7 @@ def new_project(ctx, name=None, max_active=1):
 
 def submit(client, key, op, prompt="a lighthouse", kind="t2v", **params):
     body = {"operation_id": op, "kind": kind,
-            "params": {"prompt": prompt, "num_frames": 8, "width": 320, "height": 192, **params}}
+            "params": {"prompt": prompt, "num_frames": 124, "width": 320, "height": 192, **params}}
     return client.post("/v1/jobs", json=body, headers={"Authorization": f"Bearer {key}"})
 
 

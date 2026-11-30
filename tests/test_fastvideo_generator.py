@@ -72,10 +72,10 @@ def test_snapshot_model_dir_override(tmp_path):
 
 
 def test_t2v_request_mapping(tmp_path):
-    p = RenderParams(prompt="a fox", negative_prompt="blur", width=1024, height=576, num_frames=61, fps=24, seed=7)
+    p = RenderParams(prompt="a fox", negative_prompt="blur", width=1024, height=576, num_frames=124, fps=24, seed=7)
     req = fvg.t2v_request(p, [], tmp_path)
     assert req["prompt"] == "a fox" and req["negative_prompt"] == "blur"
-    assert req["sampling"] == {"height": 576, "width": 1024, "num_frames": 61, "fps": 24, "num_inference_steps": 9,
+    assert req["sampling"] == {"height": 576, "width": 1024, "num_frames": 124, "fps": 24, "num_inference_steps": 9,
                                "guidance_scale": 1.0, "batch_cfg": False, "seed": 7}
     assert req["output"] == {"output_path": str(tmp_path), "output_video_name": "video", "save_video": True,
                              "return_frames": False}
@@ -141,7 +141,7 @@ def test_generator_loads_once_and_renders(tmp_path, fake_fastvideo, monkeypatch)
 
     out_dir = tmp_path / "work"
     out_dir.mkdir()
-    res = gen.generate("t2v", RenderParams(prompt="a fox", num_frames=8), [], out_dir)
+    res = gen.generate("t2v", RenderParams(prompt="a fox", num_frames=124), [], out_dir)
     assert res.video_path == out_dir / "video.mp4" and res.video_path.is_file()
     assert not (out_dir / "a fox.mp4").exists()
     assert len(fake_fastvideo.instances) == 1

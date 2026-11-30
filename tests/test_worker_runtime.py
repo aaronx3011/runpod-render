@@ -13,7 +13,7 @@ SECRET = b"test"
 def make_input(**over) -> dict:
     inp = WorkerJobInput(
         job_id="job1", attempt_id="att1", attempt_token=sign_attempt(SECRET, "att1", 1), kind=JobKind.T2V,
-        model_revision="mock-rev", params=RenderParams(prompt="p", num_frames=4),
+        model_revision="mock-rev", params=RenderParams(prompt="p", num_frames=124),
         upload=UploadTargets(video_url="http://s3.test/v.mp4", manifest_url="http://s3.test/m.json"),
         callback_base_url="http://cp.test/worker/v1")
     return {**inp.model_dump(mode="json"), **over}

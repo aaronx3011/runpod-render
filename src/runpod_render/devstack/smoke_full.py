@@ -41,7 +41,7 @@ def main() -> int:
         _, key = create_project(s, f"smoke-{uuid.uuid4().hex[:8]}")
     h = {"Authorization": f"Bearer {key}"}
     body = {"operation_id": "smoke-1", "kind": "t2v",
-            "params": {"prompt": "smoke test: a lighthouse at dusk", "num_frames": 8, "width": 320, "height": 192}}
+            "params": {"prompt": "smoke test: a lighthouse at dusk", "num_frames": 124, "width": 320, "height": 192}}
     j1 = httpx.post(f"{API}/v1/jobs", json=body, headers=h)
     j2 = httpx.post(f"{API}/v1/jobs", json=body, headers=h)
     print("submit:", j1.status_code, j2.status_code)

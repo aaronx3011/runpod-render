@@ -86,7 +86,7 @@ def main() -> int:
     inp = WorkerJobInput(
         job_id=job_id, attempt_id=attempt_id, attempt_token=sign_attempt(SECRET, attempt_id, 1),
         kind=JobKind.T2V, model_revision=os.environ.get("MODEL_REVISION", "mock-rev"),
-        params=RenderParams(prompt="smoke test: a lighthouse at dusk", num_frames=8, width=320, height=192),
+        params=RenderParams(prompt="smoke test: a lighthouse at dusk", num_frames=124, width=320, height=192),
         upload=UploadTargets(video_url=presign(f"{prefix}/video.mp4", "video/mp4"),
                              manifest_url=presign(f"{prefix}/manifest.json", "application/json")),
         callback_base_url=f"http://{CALLBACK_HOST}:{PORT}/worker/v1")
