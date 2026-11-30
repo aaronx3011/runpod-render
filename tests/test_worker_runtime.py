@@ -98,3 +98,12 @@ def test_clip_message_keeps_root_cause():
     assert out.startswith("RuntimeError: Forward execution thread failed.")
     assert out.endswith("ValueError: the real cause")
     assert clip_message("short") == "short"
+
+
+
+def test_worker_entry_quiets_httpx_logging():
+    import pathlib
+
+    # runpod_entry builds the runtime at import (needs a GPU), so check the source instead.
+    src = (pathlib.Path(__file__).parents[1] / "src/runpod_render/worker/runpod_entry.py").read_text()
+    assert 'for _noisy in ("httpx", "httpcore"):' in src and "setLevel(logging.WARNING)" in src
