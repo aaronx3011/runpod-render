@@ -5,7 +5,7 @@
 #   ~/.config/runpod-render/control.env    (template: deploy/control/control.env.example)
 # The workflow sets IMAGE_TAG to the git SHA it built, then runs, in order:
 #   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml run --rm migrate
-#   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml up -d --wait api scheduler
+#   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml up -d --wait api fastvideo scheduler
 # (--env-file also supplies CONTROL_API_BIND for the port mapping.)
 name: runpod-render-control
 
@@ -32,6 +32,19 @@ services:
     ports: ["${CONTROL_API_BIND:-127.0.0.1:18080}:8080"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  # FastVideo-compatible API for DreamVerse (no auth): bind CONTROL_COMPAT_BIND to a private address
+  # only (e.g. <vpn-ip>:18090). Never point the public reverse proxy at it.
+  fastvideo:
+    <<: *control
+    command: ["python", "-m", "runpod_render.control", "compat-api", "--host", "0.0.0.0", "--port", "8090"]
+    ports: ["${CONTROL_COMPAT_BIND:-127.0.0.1:18090}:8090"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 6
