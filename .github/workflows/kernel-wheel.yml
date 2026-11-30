@@ -68,7 +68,8 @@ jobs:
               git -C /src checkout --detach "$FASTVIDEO_COMMIT"
               cd /src/fastvideo-kernel
               ./build.sh --wheel-dir /out
-              python -c "import fastvideo_kernel; print(\"import ok\")"
+              # Importing fastvideo_kernel needs a GPU (Triton driver); check the wheel has the compiled extensions.
+              python -m zipfile -l /out/fastvideo_kernel-*.whl | grep -E "\.so\b" || { echo "no compiled extension in the wheel"; exit 1; }
             '
           ls -l out
 
