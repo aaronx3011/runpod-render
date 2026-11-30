@@ -13,31 +13,19 @@ presigned URLs, then reports completion. Code: `src/runpod_render/worker/fastvid
 
 ## Build
 
-Build from the repository root on an x86_64 machine; no GPU is needed.
+The image is a thin layer on RunPod's PyTorch image (CUDA 13.0 devel, Python 3.12, torch 2.12.0),
+pinned by digest in [`pins.env`](pins.env). Nothing CUDA is compiled during the image build:
 
-```bash
-docker buildx build -f worker/Dockerfile --platform linux/amd64 \
-  --build-arg IMAGE_TAG=$(git rev-parse --short HEAD) --build-arg MAX_JOBS=4 \
-  -t runpod-render-worker:$(git rev-parse --short HEAD) .
-```
+1. **Kernel, once per FastVideo commit/arch:** run the `kernel-wheel` workflow (Actions → kernel-wheel →
+   Run workflow). It compiles `fastvideo-kernel` for `KERNEL_ARCH` (12.0a) inside the base image on a
+   GitHub-hosted runner and publishes the wheel as release `KERNEL_RELEASE`. Copy the sha256 it prints
+   into `KERNEL_WHEEL_SHA256` in `pins.env`.
+2. **Image, on every worker change:** the `worker-image` workflow installs FastVideo `[fasth3]` against
+   that wheel (torch is constrained to the base image's versions, so it is never replaced), then this
+   repository's `worker` extra, and pushes `ghcr.io/aaronx3011/runpod-render-worker:<git sha>`.
 
-| Build arg | Default | Notes |
-|---|---|---|
-| `IMAGE_TAG` | `dev` | Git SHA of this repo; baked in as env `IMAGE_TAG`, written to every manifest |
-| `MAX_JOBS` | `4` | Parallel nvcc jobs for the kernel build. Each can use 2–4 GB RAM; keep it ≤ 4 on a 15 GB box |
-| `FASTVIDEO_COMMIT` | `5af9897e…` | hao-ai-lab/FastVideo commit; the kernel is built from this tree |
-| `FASTVIDEO_REPO` | GitHub upstream | |
-| `TORCH_CUDA_ARCH_LIST` | `12.0a` | Kernel arch. `build.sh` uses it instead of probing a GPU |
-| `TORCH_BACKEND` | `cu130` | `UV_TORCH_BACKEND` for torch 2.12.0 |
-| `CUDA_VERSION` | `13.0.2` | `nvidia/cuda:<ver>-cudnn-devel-ubuntu24.04` |
-| `RUNTIME_IMAGE` | cudnn **devel** | Final-stage base. Kept on devel because FlashInfer/CuTe JIT-compile for sm_120a at run time and need nvcc; try `-cudnn-runtime-` only after a GPU run proves nothing JIT-compiles |
-| `UV_VERSION` | `0.13.10` | |
-
-Stages: `build` installs Python 3.12 + torch cu130, builds `fastvideo-kernel` from source with
-`build.sh --wheel-dir` for 12.0a, installs FastVideo `[fasth3]` against that wheel
-(`--no-sources-package fastvideo-kernel`, so uv does not build it a second time), then this repo
-with the `worker` extra. `runtime` copies only `/opt/venv` and adds ffmpeg. Expect a long first
-build (CUTLASS sources) and an image of roughly 15–20 GB.
+To bump FastVideo: change `FASTVIDEO_COMMIT` and `KERNEL_RELEASE` in `pins.env`, run `kernel-wheel`,
+update `KERNEL_WHEEL_SHA256`. A manual build is described in the header of `Dockerfile`.
 
 ## Runtime environment
 
