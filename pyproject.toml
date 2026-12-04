@@ -20,6 +20,8 @@ rr-control = "runpod_render.control.cli:main"
 # CPU control plane (API, scheduler, reconciler).
 control = [
   "fastapi>=0.115",
+  # fastapi 0.165 telemetry calls get_logger() with the pre-1.46 signature; 1.46.0 breaks every request.
+  "opentelemetry-api<1.46",
   "uvicorn[standard]>=0.30",
   "sqlalchemy>=2.0",
   "psycopg[binary]>=3.2",
@@ -33,6 +35,9 @@ worker = [
 # Local fake RunPod + mock worker + tests.
 dev = [
   "fastapi>=0.115",
+  # fastapi 0.165 telemetry calls get_logger() with the pre-1.46 signature; 1.46.0 breaks every request.
+  "opentelemetry-api<1.46",
+  "pillow>=10",
   "uvicorn[standard]>=0.30",
   "boto3>=1.34",
   "pytest>=8",
