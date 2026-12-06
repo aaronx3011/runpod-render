@@ -53,10 +53,21 @@ def test_runpod_status_and_logs_need_a_worker(make_ctx):
     ctx = make_ctx(admin_api_key="admin-test-key")
     client = TestClient(create_app(ctx))
     rp = client.get("/admin/v1/runpod", headers=ADMIN).json()
-    assert set(rp["endpoints"]) == {"t2v", "omni"}
+    assert list(rp["endpoints"]) == ["t2v", "omni"]
     assert rp["endpoints"]["t2v"]["health"]["workers"] == {"idle": 0, "running": 0}
     _, key = new_project(ctx)
     job = submit(client, key, "op-logs").json()
     r = client.get(f"/admin/v1/jobs/{job['id']}/logs", headers=ADMIN)
     assert r.status_code == 409  # nobody has claimed it yet
     assert client.get(f"/admin/v1/jobs/{job['id']}/logs").status_code == 401
+
+
+def test_dashboard_also_watches_the_image_endpoints(make_ctx):
+    ctx = make_ctx(admin_api_key="admin-test-key", runpod_endpoint_image_t2i="h3-image-t2i",
+                   runpod_endpoint_image_edit="h3-image-edit")
+    client = TestClient(create_app(ctx))
+    rp = client.get("/admin/v1/runpod", headers=ADMIN).json()["endpoints"]
+    assert list(rp) == ["t2v", "omni", "image t2i", "image edit"]
+    assert rp["image edit"]["endpoint_id"] == "h3-image-edit" and "health" in rp["image edit"]
+    overview = client.get("/admin/v1/overview", headers=ADMIN).json()
+    assert list(overview["endpoints"]) == ["t2v", "omni", "image t2i", "image edit"]
