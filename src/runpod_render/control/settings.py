@@ -35,6 +35,9 @@ class Settings:
     runpod_mgmt_base: str = "https://api.runpod.io"
     runpod_endpoint_t2v: str = ""
     runpod_endpoint_omni: str = ""
+    # MiniMax-H3-Image endpoints: DreamVerse calls them directly; the dashboard only shows their health.
+    runpod_endpoint_image_t2i: str = ""
+    runpod_endpoint_image_edit: str = ""
     runpod_webhook_secret: str = ""
     admin_api_key: str = ""  # bearer key for /admin/v1 and the dashboard; empty disables them
     runpod_timeout_s: float = 10.0
@@ -64,6 +67,13 @@ class Settings:
             raise ConfigError(f"no RunPod endpoint configured for kind {kind}")
         return ep
 
+    @property
+    def dashboard_endpoints(self) -> dict[str, str]:
+        """Every RunPod endpoint the dashboard watches, by label, in display order; unset ones are absent."""
+        labelled = {"t2v": self.runpod_endpoint_t2v, "omni": self.runpod_endpoint_omni,
+                    "image t2i": self.runpod_endpoint_image_t2i, "image edit": self.runpod_endpoint_image_edit}
+        return {label: ep for label, ep in labelled.items() if ep}
+
     def model_revision_for(self, kind: JobKind) -> str:
         return self.model_revision_t2v if kind == JobKind.T2V else self.model_revision_omni
 
@@ -85,6 +95,8 @@ class Settings:
             "runpod_mgmt_base": _env("RUNPOD_MGMT_BASE", "https://api.runpod.io"),
             "runpod_endpoint_t2v": _env("RUNPOD_ENDPOINT_T2V", ""),
             "runpod_endpoint_omni": _env("RUNPOD_ENDPOINT_OMNI", ""),
+            "runpod_endpoint_image_t2i": _env("RUNPOD_ENDPOINT_IMAGE_T2I", ""),
+            "runpod_endpoint_image_edit": _env("RUNPOD_ENDPOINT_IMAGE_EDIT", ""),
             "runpod_webhook_secret": _env("RUNPOD_WEBHOOK_SECRET", ""),
             "admin_api_key": _env("ADMIN_API_KEY", ""),
             "model_revision_t2v": _env("MODEL_REVISION_T2V", fallback_rev),

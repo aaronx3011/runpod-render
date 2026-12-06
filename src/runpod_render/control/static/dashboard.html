@@ -188,7 +188,7 @@
       tile("Active renders", `${d.active} / ${d.max_active}`, el("div", {class: "meter"}, el("span", {style: `width:${pct}%`}))),
       tile("Queued", c.queued || 0), tile("Running", c.running || 0),
       tile("Completed (24h)", d.completed_24h), tile("Failed (24h)", d.failed_24h),
-      tile("Endpoints", ["t2v", "omni"].map((k) => `${k} ${d.endpoints[k] ? "✓" : "–"}`).join("  ")),
+      tile("Endpoints", Object.keys(d.endpoints).join(" · ") || "none"),
     );
 
     $("projects").replaceChildren(...(d.projects.length ? d.projects.map((p) =>

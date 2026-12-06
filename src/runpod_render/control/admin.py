@@ -18,7 +18,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from runpod_render.contracts import JobKind, JobStatus
+from runpod_render.contracts import JobStatus
 
 from . import service
 from .context import Context
@@ -106,7 +106,7 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
             "now": datetime.now(UTC).isoformat(),
             "active": sum(active_by_project.values()), "max_active": s.max_active_renders,
             "status_counts": status_counts, "completed_24h": done_24h, "failed_24h": failed_24h,
-            "endpoints": {"t2v": bool(s.runpod_endpoint_t2v), "omni": bool(s.runpod_endpoint_omni)},
+            "endpoints": {label: True for label in s.dashboard_endpoints},
             "projects": [{"id": p.id, "name": p.name, "max_active": p.max_active,
                           "active": active_by_project.get(p.id, 0), "queued": queued_by_project.get(p.id, 0)}
                          for p in projects],
@@ -134,15 +134,11 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
             if health_cache["data"] is not None and time.monotonic() - health_cache["at"] < 5:
                 return health_cache["data"]
             out = {}
-            configured = {k: (c.settings.runpod_endpoint_t2v if k == JobKind.T2V else c.settings.runpod_endpoint_omni)
-                          for k in JobKind}
-            for kind, ep in configured.items():
-                if not ep:
-                    continue
+            for label, ep in c.settings.dashboard_endpoints.items():
                 try:
-                    out[kind.value] = {"endpoint_id": ep, "health": c.runpod.health(ep)}
+                    out[label] = {"endpoint_id": ep, "health": c.runpod.health(ep)}
                 except Exception as exc:  # noqa: BLE001 - show the failure instead of breaking the page
-                    out[kind.value] = {"endpoint_id": ep, "error": f"{type(exc).__name__}: {exc}"[:300]}
+                    out[label] = {"endpoint_id": ep, "error": f"{type(exc).__name__}: {exc}"[:300]}
             data = {"checked_at": datetime.now(UTC).isoformat(), "endpoints": out}
             health_cache.update(at=time.monotonic(), data=data)
             return data
