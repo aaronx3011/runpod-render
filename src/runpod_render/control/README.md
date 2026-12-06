@@ -52,7 +52,7 @@ from the stack. Point them elsewhere with `RR_TEST_DATABASE_URL` / `RR_TEST_S3_E
 ## Environment
 
 Required: `DATABASE_URL`, `ATTEMPT_TOKEN_SECRET`. For real work also `PUBLIC_BASE_URL`,
-`S3_*`, `RUNPOD_API_KEY`, `RUNPOD_ENDPOINT_T2V`, `RUNPOD_ENDPOINT_OMNI`, `RUNPOD_ENDPOINT_IMAGE_T2I` and `RUNPOD_ENDPOINT_IMAGE_EDIT` (dashboard health only), `MODEL_REVISION_T2V`,
+`S3_*`, `RUNPOD_API_KEY`, `RUNPOD_ENDPOINT_T2V`, `RUNPOD_ENDPOINT_OMNI`, `RUNPOD_ENDPOINT_IMAGE_T2I` and `RUNPOD_ENDPOINT_IMAGE_EDIT` (MiniMax-H3-Image jobs, see [docs/image-jobs.md](../../../docs/image-jobs.md); `MAX_ACTIVE_IMAGES` caps them), `MODEL_REVISION_T2V`,
 `MODEL_REVISION_OMNI` (fallback `MODEL_REVISION`), `RUNPOD_WEBHOOK_SECRET` (no webhook is sent if
 empty). `RUNPOD_API_BASE` may be `https://api.runpod.ai` or `https://api.runpod.ai/v2`.
 Optional tuning, with defaults, is listed in [`.env.example`](../../../.env.example).

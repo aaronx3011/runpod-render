@@ -19,8 +19,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import (
+    IMAGE_KINDS,
+    MAX_IMAGE_REFERENCES,
     AttemptStatus,
     ClaimRequest,
+    ImageParams,
     InvalidToken,
     JobKind,
     JobStatus,
@@ -145,15 +148,23 @@ class Stale(Conflict):
 def submit_job(session: Session, storage: Storage | None, project: Project,
                req: SubmitJobRequest) -> tuple[Job, bool]:
     """Create the job, or return the existing one for the same operation_id. (job, created)."""
-    phash = params_hash(req)
+    if req.kind in IMAGE_KINDS:
+        raise Unprocessable("image jobs (t2i, edit) are submitted through the compat API's /runpod/v2 facade")
+    return _insert_job(session, project, req.operation_id, req.kind, req.params.model_dump(mode="json"),
+                       list(req.reference_upload_ids), params_hash(req), storage=storage)
+
+
+def _insert_job(session: Session, project: Project, operation_id: str, kind: JobKind, params: dict,
+                upload_ids: list[str], phash: str, *, storage: Storage | None) -> tuple[Job, bool]:
+    req = _JobSpec(operation_id, kind, upload_ids)
     existing = session.scalar(select(Job).where(Job.project_id == project.id, Job.operation_id == req.operation_id))
     if existing is not None:
         if existing.params_hash != phash:
             raise Conflict("operation_id already used with different parameters")
         return existing, False
     if req.reference_upload_ids:
-        if req.kind != JobKind.OMNI:
-            raise Unprocessable("reference_upload_ids are only valid for omni jobs")
+        if req.kind not in (JobKind.OMNI, JobKind.EDIT):
+            raise Unprocessable("reference_upload_ids are only valid for omni and edit jobs")
         uploads = {u.id: u for u in session.scalars(select(Upload).where(
             Upload.project_id == project.id, Upload.id.in_(req.reference_upload_ids)))}
         for uid in req.reference_upload_ids:
@@ -163,7 +174,7 @@ def submit_job(session: Session, storage: Storage | None, project: Project,
             if storage is not None and storage.head(up.object_key) is None:
                 raise Unprocessable(f"upload {uid} has not been uploaded yet")
     job = Job(id=new_id("job"), project_id=project.id, operation_id=req.operation_id, kind=req.kind.value,
-              params=req.params.model_dump(mode="json"), reference_upload_ids=list(req.reference_upload_ids),
+              params=params, reference_upload_ids=list(req.reference_upload_ids),
               params_hash=phash, status=JobStatus.QUEUED.value, current_fence=0, attempt_count=0)
     # Concurrent duplicate submits race on uq_jobs_project_operation; use a savepoint so the
     # loser can read the winner's row instead of failing.
@@ -180,6 +191,81 @@ def submit_job(session: Session, storage: Storage | None, project: Project,
             raise Conflict("operation_id already used with different parameters") from None
         return existing, False
     return job, True
+
+
+@dataclass(frozen=True)
+class _JobSpec:
+    operation_id: str
+    kind: JobKind
+    reference_upload_ids: list[str]
+
+
+def image_mime(data: bytes) -> str | None:
+    """The MIME type of PNG, JPEG or WebP bytes, else None."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def submit_image_job(session: Session, storage: Storage, project: Project, kind: JobKind, params: ImageParams,
+                     images: list[bytes], operation_id: str) -> tuple[Job, bool]:
+    """Create a t2i or edit job; edit reference images are stored as uploads (deduplicated)."""
+    kind = JobKind(kind)
+    if kind not in IMAGE_KINDS:
+        raise Unprocessable(f"{kind} is not an image kind")
+    if kind == JobKind.T2I and images:
+        raise Unprocessable("task t2i takes no images; use the edit endpoint")
+    if kind == JobKind.EDIT and not 1 <= len(images) <= MAX_IMAGE_REFERENCES:
+        raise Unprocessable(f"task edit needs 1 to {MAX_IMAGE_REFERENCES} images")
+    upload_ids = []
+    for i, data in enumerate(images):
+        mime = image_mime(data)
+        if mime is None:
+            raise Unprocessable(f"images[{i}] is not a PNG, JPEG or WebP image")
+        upload_ids.append(store_reference(session, storage, project, "image", mime, data).id)
+    canonical = {"kind": kind.value, "params": params.model_dump(mode="json"), "references": upload_ids}
+    phash = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return _insert_job(session, project, operation_id, kind, params.model_dump(mode="json"), upload_ids, phash,
+                       storage=None)
+
+
+def image_output_key(attempt: Attempt, mime: str) -> str:
+    return f"{attempt.output_prefix}/image.{'png' if mime == 'image/png' else 'jpg'}"
+
+
+def mark_image_running(job: Job, attempt: Attempt) -> None:
+    """RunPod reports the image job IN_PROGRESS (the h3image worker makes no claim callback)."""
+    now = utcnow()
+    attempt.status = AttemptStatus.RUNNING.value
+    attempt.claimed_at = attempt.claimed_at or now
+    attempt.stage = Stage.RENDERING.value
+    if job.status == JobStatus.QUEUED.value:
+        job.status = JobStatus.RUNNING.value
+        job.started_at = job.started_at or now
+
+
+def mark_image_completed(job: Job, attempt: Attempt, *, key: str, sha256: str, size: int,
+                         execution_ms: int | None) -> None:
+    now = utcnow()
+    render_s = (execution_ms or 0) / 1000
+    t = StageTimings(render_s=render_s).model_dump(mode="json")
+    attempt.status = AttemptStatus.COMPLETED.value
+    attempt.finished_at = now
+    attempt.stage = None
+    attempt.timings = {**(attempt.timings or {}), **t}
+    job.status = JobStatus.COMPLETED.value
+    job.result_video_key = key  # the result columns are shared with video jobs; the extension tells them apart
+    job.result_manifest_key = None
+    job.result_video_sha256 = sha256
+    job.result_video_bytes = size
+    job.timings = t
+    job.error = None
+    job.started_at = job.started_at or (now - timedelta(milliseconds=execution_ms or 0))
+    job.finished_at = now
 
 
 def job_view(job: Job, current: Attempt | None) -> JobView:

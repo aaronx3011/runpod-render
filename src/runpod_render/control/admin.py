@@ -18,11 +18,11 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from runpod_render.contracts import JobStatus
+from runpod_render.contracts import IMAGE_KINDS, JobStatus
 
 from . import service
 from .context import Context
-from .db import ACTIVE_ATTEMPT_STATUSES, Attempt, Job, Project
+from .db import ACTIVE_ATTEMPT_STATUSES, Attempt, Job, Project, Upload
 
 _DASHBOARD = files(__package__).joinpath("static/dashboard.html")
 
@@ -73,7 +73,7 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
                             headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY",
                                      "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
                                                                 "script-src 'self' 'unsafe-inline'; "
-                                                                "media-src 'self' https:; frame-ancestors 'none'"})
+                                                                "media-src 'self' https:; img-src 'self' https:; frame-ancestors 'none'"})
 
     @app.get("/admin/v1/overview", dependencies=[Admin])
     def overview(session: Db, c: Ctx, limit: int = Query(100, ge=1, le=500),
@@ -182,5 +182,12 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
         if job.status != JobStatus.COMPLETED.value or not job.result_video_key:
             raise service.Conflict(f"job is {job.status}, nothing to download")
         ttl = c.settings.download_ttl_s
-        return {"url": c.storage.presign_get(job.result_video_key, ttl),
-                "manifest_url": c.storage.presign_get(job.result_manifest_key, ttl)}
+        out = {"url": c.storage.presign_get(job.result_video_key, ttl),
+               "manifest_url": c.storage.presign_get(job.result_manifest_key, ttl) if job.result_manifest_key else None}
+        if job.kind in {k.value for k in IMAGE_KINDS}:
+            # Image jobs: the reference images too, in order, so the dashboard can show what was edited.
+            uploads = {u.id: u for u in session.scalars(select(Upload).where(
+                Upload.id.in_(job.reference_upload_ids or [])))}
+            out["reference_urls"] = [c.storage.presign_get(uploads[uid].object_key, ttl)
+                                     for uid in job.reference_upload_ids or [] if uid in uploads]
+        return out

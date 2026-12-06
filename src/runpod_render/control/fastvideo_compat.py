@@ -21,6 +21,13 @@ Implements the subset that client uses:
   DELETE /v1/videos/{id}               -> cancel
   POST   /v1/videos/sync               -> waits for the render, then 302 to the MP4
 
+MiniMax-H3-Image jobs use a RunPod-shaped facade (docs/image-jobs.md), so a client written for the RunPod
+job API (DreamVerse's dv-sglang-diffusion plugin) only changes its base URL. ENDPOINT is image-t2i or image-edit:
+  POST   /runpod/v2/{ENDPOINT}/run           {"input": {prompt, size, seed?, images?}} -> {"id", "status"}
+  GET    /runpod/v2/{ENDPOINT}/status/{id}   -> IN_QUEUE | IN_PROGRESS | COMPLETED (output: image) | FAILED | CANCELLED
+  POST   /runpod/v2/{ENDPOINT}/cancel/{id}
+  GET    /runpod/v2/{ENDPOINT}/health        -> the real endpoint's RunPod /health
+
 The client sends no credentials, so this app has NO authentication. Every request acts as one
 project (COMPAT_PROJECT, by name). Bind it only to a private interface (e.g. the VPN address),
 never behind the public reverse proxy.
@@ -29,6 +36,7 @@ never behind the public reverse proxy.
 import base64
 import binascii
 import logging
+import re
 import time
 import uuid
 
@@ -39,8 +47,10 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from runpod_render.contracts import (
+    MAX_IMAGE_REFERENCES,
     MAX_REFERENCES,
     MAX_REFERENCES_BY_TYPE,
+    ImageParams,
     JobKind,
     JobStatus,
     RenderParams,
@@ -50,7 +60,7 @@ from runpod_render.contracts import (
 from . import scheduler, service
 from .context import Context
 from .db import Job, Project
-from .settings import Settings
+from .settings import ConfigError, Settings
 
 log = logging.getLogger("runpod_render.compat")
 
@@ -67,6 +77,48 @@ _REFERENCE_FIELDS = (("image", "image_reference", "image_url"), ("video", "video
 _UNSUPPORTED_FIELDS = ("input_reference", "reference_url", "video_url", "video_path",
                        "draft_bundle", "image_urls", "video_urls", "audio_urls", "reference_images")
 MAX_REFERENCE_BYTES = 64 * 1024 * 1024
+# The RunPod-shaped image facade: endpoint name -> job kind.
+IMAGE_ENDPOINTS = {"image-t2i": JobKind.T2I, "image-edit": JobKind.EDIT}
+_RUNPOD_STATUS = {JobStatus.QUEUED.value: "IN_QUEUE", JobStatus.RUNNING.value: "IN_PROGRESS",
+                  JobStatus.COMPLETED.value: "COMPLETED", JobStatus.FAILED.value: "FAILED",
+                  JobStatus.CANCELLED.value: "CANCELLED"}
+_SIZE = re.compile(r"(\d{2,5})[xX](\d{2,5})")
+
+
+def parse_image_input(endpoint: str, body) -> tuple[JobKind, ImageParams, list[bytes]]:
+    """A RunPod-style `{"input": {...}}` body for the h3image endpoints -> (kind, params, reference bytes)."""
+    kind = IMAGE_ENDPOINTS.get(endpoint)
+    if kind is None:
+        raise service.NotFound(f"no image endpoint {endpoint!r}; use one of {', '.join(IMAGE_ENDPOINTS)}")
+    inp = body.get("input") if isinstance(body, dict) else None
+    if not isinstance(inp, dict):
+        raise service.ServiceError("the request body must be {\"input\": {...}}")
+    if inp.get("task", kind.value) != kind.value:
+        raise service.ServiceError(f"endpoint {endpoint} serves task {kind.value!r}, not {inp.get('task')!r}")
+    size = _SIZE.fullmatch(str(inp.get("size", "2048x2048")).strip())
+    if size is None:
+        raise service.ServiceError("size must be WIDTHxHEIGHT, such as 2048x2048")
+    seed = inp.get("seed")
+    if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool)):
+        raise service.ServiceError("seed must be an integer")
+    try:
+        params = ImageParams(prompt=inp.get("prompt") or "", width=int(size[1]), height=int(size[2]), seed=seed)
+    except ValidationError as exc:
+        msgs = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors())
+        raise service.ServiceError(f"invalid input: {msgs}") from None
+    raw = inp.get("images") or []
+    if not isinstance(raw, list) or len(raw) > MAX_IMAGE_REFERENCES:
+        raise service.ServiceError(f"images must be a list of at most {MAX_IMAGE_REFERENCES} base64 strings")
+    images = []
+    for i, value in enumerate(raw):
+        if not isinstance(value, str):
+            raise service.ServiceError(f"images[{i}] must be a base64 string")
+        payload = value.partition(",")[2] if value[:5].lower() == "data:" else value
+        try:
+            images.append(base64.b64decode(payload, validate=True))
+        except (binascii.Error, ValueError):
+            raise service.ServiceError(f"images[{i}] is not valid base64") from None
+    return kind, params, images
 
 
 def _decode_data_url(value, media_type: str) -> tuple[str, bytes]:
@@ -262,6 +314,80 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
                 return _err(500, (job.error or f"job {job.status}")[:2048])
             await asyncio.sleep(poll_s)
         return _err(504, f"render {job_id} did not finish within {int(sync_timeout_s)} s; it keeps running")
+
+    # ---------------------------------------------------------------- RunPod-shaped image facade
+
+    def _image_job(endpoint: str, job_id: str) -> Job:
+        job = _job(job_id)
+        if IMAGE_ENDPOINTS.get(endpoint) != JobKind(job.kind):
+            raise service.NotFound("image job not found")
+        return job
+
+    def _runpod_view(job: Job) -> dict:
+        c = get_ctx()
+        v: dict = {"id": job.id, "status": _RUNPOD_STATUS.get(job.status, "IN_QUEUE")}
+        if job.status == JobStatus.COMPLETED.value and job.result_video_key:
+            data = c.storage.get_bytes(job.result_video_key)
+            if data is None:
+                return {"id": job.id, "status": "FAILED", "error": "the stored image is missing"}
+            params = ImageParams.model_validate(job.params)
+            v["output"] = {"image": base64.b64encode(data).decode(), "mime": service.image_mime(data),
+                           "width": params.width, "height": params.height}
+            if job.timings and job.timings.get("render_s") is not None:
+                v["executionTime"] = int(job.timings["render_s"] * 1000)
+        elif job.status in (JobStatus.FAILED.value, JobStatus.CANCELLED.value):
+            v["error"] = (job.error or f"job {job.status}")[:2048]
+        return v
+
+    def _submit_image(endpoint: str, body) -> str:
+        kind, params, images = parse_image_input(endpoint, body)
+        c = get_ctx()
+        try:
+            c.settings.endpoint_for(kind)
+        except ConfigError as exc:
+            raise service.ServiceError(f"{endpoint} is not configured on this server: {exc}") from None
+        with c.sessions.begin() as session:
+            job, _ = service.submit_image_job(session, c.storage, project(session), kind, params, images,
+                                              operation_id=f"compat-{uuid.uuid4().hex}")
+            return job.id
+
+    @app.post("/runpod/v2/{endpoint}/run")
+    async def image_run(endpoint: str, request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            raise service.ServiceError("the request body must be JSON") from None
+        job_id = await run_in_threadpool(_submit_image, endpoint, body)
+        return {"id": job_id, "status": "IN_QUEUE"}
+
+    @app.get("/runpod/v2/{endpoint}/status/{job_id}")
+    def image_status(endpoint: str, job_id: str):
+        job = _image_job(endpoint, job_id)
+        if job.current_attempt_id and job.status in (JobStatus.QUEUED.value, JobStatus.RUNNING.value):
+            # Settle from RunPod now instead of waiting for the scheduler's next reconcile pass.
+            try:
+                scheduler.reconcile_attempt(get_ctx(), job.current_attempt_id)
+            except Exception:
+                log.exception("on-demand reconcile of %s failed", job.current_attempt_id)
+            job = _job(job_id)
+        return _runpod_view(job)
+
+    @app.post("/runpod/v2/{endpoint}/cancel/{job_id}")
+    def image_cancel(endpoint: str, job_id: str):
+        _image_job(endpoint, job_id)
+        delete_video(job_id)
+        return _runpod_view(_job(job_id))
+
+    @app.get("/runpod/v2/{endpoint}/health")
+    def image_health(endpoint: str):
+        kind = IMAGE_ENDPOINTS.get(endpoint)
+        if kind is None:
+            raise service.NotFound(f"no image endpoint {endpoint!r}")
+        c = get_ctx()
+        try:
+            return c.runpod.health(c.settings.endpoint_for(kind))
+        except ConfigError as exc:
+            raise service.ServiceError(f"{endpoint} is not configured on this server: {exc}") from None
 
     return app
 
