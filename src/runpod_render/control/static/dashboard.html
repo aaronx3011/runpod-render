@@ -57,7 +57,9 @@
   .detail p.prompt-full { margin: 0; white-space: pre-wrap; }
   dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 12px; margin: 0; }
   dl.kv dt { color: var(--muted); } dl.kv dd { margin: 0; font-variant-numeric: tabular-nums; word-break: break-all; }
-  video { width: 100%; border-radius: 6px; background: #000; }
+  video, img.result { width: 100%; border-radius: 6px; background: #000; display: block; }
+  .refs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .refs img { height: 72px; border-radius: 4px; border: 1px solid var(--line); }
   .err { color: var(--bad); }
   ol.timeline { list-style: none; margin: 0; padding: 0; }
   ol.timeline li { display: grid; grid-template-columns: 16px 1fr auto; gap: 8px; padding: 3px 0; align-items: baseline; }
@@ -136,6 +138,7 @@
 <script>
 (() => {
   const KEY = "rr_admin_key";
+  const IMAGE_KINDS = new Set(["t2i", "edit"]);
   const $ = (id) => document.getElementById(id);
   let selected = null, timer = null, lastOk = 0;
 
@@ -336,7 +339,8 @@
       el("div", {class: "block"}, el("h3", {}, "Job"), kv({
         project: j.project, operation: j.operation_id, kind: j.kind, references: j.references,
         created: fmtTime(j.created_at), started: fmtTime(j.started_at), finished: j.finished_at ? fmtTime(j.finished_at) : null,
-        duration: j.started_at ? fmtDur(j.started_at, j.finished_at) : null, video: j.video_bytes ? fmtBytes(j.video_bytes) : null,
+        duration: j.started_at ? fmtDur(j.started_at, j.finished_at) : null,
+        [IMAGE_KINDS.has(j.kind) ? "image" : "video"]: j.video_bytes ? fmtBytes(j.video_bytes) : null,
         error: j.error})),
       el("div", {class: "block"}, el("h3", {}, "Parameters"), el("pre", {}, JSON.stringify(j.params, null, 2))),
       j.timings ? el("div", {class: "block"}, el("h3", {}, "Timings"), el("pre", {}, JSON.stringify(j.timings, null, 2))) : null);
@@ -345,12 +349,22 @@
     if (j.status === "completed") {
       const holder = el("div", {class: "block"}, el("h3", {}, "Result"));
       right.append(holder);
-      const existing = document.querySelector("#detail video");
-      if (quiet && existing && existing.dataset.job === j.id) holder.append(existing.closest(".media"));
+      const image = IMAGE_KINDS.has(j.kind);
+      const existing = document.querySelector(`#detail .media[data-job="${j.id}"]`);
+      if (quiet && existing) holder.append(existing);
       else api("/admin/v1/jobs/" + encodeURIComponent(j.id) + "/download").then((u) => {
-        const v = el("video", {controls: "", preload: "metadata", src: u.url}); v.dataset.job = j.id;
-        holder.append(el("div", {class: "media"}, v, el("div", {}, el("a", {href: u.url, target: "_blank", rel: "noopener"}, "Download video"),
-          " · ", el("a", {href: u.manifest_url, target: "_blank", rel: "noopener"}, "manifest"))));
+        const media = image ? el("a", {href: u.url, target: "_blank", rel: "noopener"}, el("img", {class: "result", src: u.url, alt: "Generated image"}))
+          : el("video", {controls: "", preload: "metadata", src: u.url});
+        const links = el("div", {}, el("a", {href: u.url, target: "_blank", rel: "noopener"}, image ? "Open image" : "Download video"));
+        if (u.manifest_url) links.append(" · ", el("a", {href: u.manifest_url, target: "_blank", rel: "noopener"}, "manifest"));
+        const box = el("div", {class: "media"}, media, links);
+        box.dataset.job = j.id;
+        holder.append(box);
+        if (u.reference_urls && u.reference_urls.length) {
+          holder.append(el("h3", {}, `References (${u.reference_urls.length})`), el("div", {class: "refs"},
+            ...u.reference_urls.map((url, i) => el("a", {href: url, target: "_blank", rel: "noopener", title: `Picture ${i + 1}`},
+              el("img", {src: url, alt: `Reference ${i + 1}`})))));
+        }
       }).catch((e) => holder.append(el("div", {class: "err"}, e.message)));
     }
     right.append(el("div", {class: "block"}, el("h3", {}, `Attempts (${d.attempts.length})`),

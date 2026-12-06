@@ -46,6 +46,12 @@ class _Strict(BaseModel):
 class JobKind(StrEnum):
     T2V = "t2v"
     OMNI = "omni"
+    # MiniMax-H3-Image (docs/image-jobs.md): rendered by the h3image worker, which makes no callbacks.
+    T2I = "t2i"
+    EDIT = "edit"
+
+
+IMAGE_KINDS = frozenset({JobKind.T2I, JobKind.EDIT})
 
 
 class JobStatus(StrEnum):
@@ -105,6 +111,41 @@ class RenderParams(_Strict):
             raise ValueError(f"num_frames must be 17 * n + 5 (124, 141, ... 362); {value} is not, "
                              f"use {aligned_frames(value)}")
         return value
+
+
+# MiniMax-H3-Image limits, matching the h3image worker (src/runpod_render/h3image/handler.py).
+MAX_IMAGE_PROMPT = 32_000
+MAX_IMAGE_SIDE = 8192
+MAX_IMAGE_PIXELS = 6272 * 2688
+MAX_IMAGE_REFERENCES = 16
+
+
+class ImageParams(_Strict):
+    """Parameters of a t2i or edit job; the reference images are the job's uploads, in order."""
+
+    prompt: Annotated[str, Field(min_length=1, max_length=MAX_IMAGE_PROMPT)]
+    width: Annotated[int, Field(ge=64, le=MAX_IMAGE_SIDE)] = 2048
+    height: Annotated[int, Field(ge=64, le=MAX_IMAGE_SIDE)] = 2048
+    seed: Annotated[int, Field(ge=0, le=2**63 - 1)] | None = None
+
+    @field_validator("prompt")
+    @classmethod
+    def _not_blank(cls, prompt: str) -> str:
+        if not prompt.strip():
+            raise ValueError("the prompt is blank")
+        return prompt
+
+    @field_validator("height")
+    @classmethod
+    def _not_too_many_pixels(cls, height: int, info) -> int:
+        width = info.data.get("width")
+        if width is not None and width * height > MAX_IMAGE_PIXELS:
+            raise ValueError(f"{width}x{height} is more than {MAX_IMAGE_PIXELS} pixels")
+        return height
+
+    @property
+    def size(self) -> str:
+        return f"{self.width}x{self.height}"
 
 
 # ---------------------------------------------------------------- control plane -> worker

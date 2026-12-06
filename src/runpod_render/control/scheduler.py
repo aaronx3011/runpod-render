@@ -10,6 +10,7 @@ lane and the global cap are checked and consumed in one transaction.
 Tick (every SCHEDULER_INTERVAL_S):
   1. admit(): pick pending jobs fairly (project admitted longest ago first, then oldest job),
      skipping projects at their max_active, up to MAX_ACTIVE_RENDERS active attempts in total;
+     video and image jobs (docs/image-jobs.md) count in separate lanes, images against MAX_ACTIVE_IMAGES;
      create each attempt (SUBMITTING, fence = job.current_fence + 1) and commit.
   2. submit(): POST /run per new attempt, outside any transaction. Accepted -> SUBMITTED;
      timeout/5xx -> UNCERTAIN (never resubmitted blindly); not delivered -> requeued with backoff.
@@ -19,6 +20,9 @@ Reconcile (every RECONCILE_INTERVAL_S, and per attempt from the RunPod webhook):
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import logging
 import threading
 import time
@@ -26,11 +30,13 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 import httpx
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, not_, select, text
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import (
+    IMAGE_KINDS,
     AttemptStatus,
+    ImageParams,
     JobKind,
     JobStatus,
     ReferenceInput,
@@ -67,28 +73,69 @@ class Admitted:
 # ---------------------------------------------------------------- admission
 
 
-def active_counts(session: Session) -> tuple[int, dict[str, int]]:
-    rows = session.execute(select(Attempt.project_id, func.count()).where(
-        Attempt.status.in_(ACTIVE_ATTEMPT_STATUSES)).group_by(Attempt.project_id)).all()
-    per_project = {pid: n for pid, n in rows}
-    return sum(per_project.values()), per_project
+VIDEO, IMAGE = "video", "image"
+_FAMILY_KINDS = {VIDEO: [k.value for k in JobKind if k not in IMAGE_KINDS], IMAGE: [k.value for k in IMAGE_KINDS]}
 
 
-def _next_candidate(session: Session, full_projects: set[str]) -> tuple[Job, Project] | None:
+def family(kind: JobKind | str) -> str:
+    """Video and image jobs have separate lanes and caps (docs/image-jobs.md)."""
+    return IMAGE if JobKind(kind) in IMAGE_KINDS else VIDEO
+
+
+def active_lane_counts(session: Session) -> dict[tuple[str, str], int]:
+    """Active attempts per (project, family)."""
+    rows = session.execute(select(Attempt.project_id, Job.kind, func.count())
+                           .join(Job, Job.id == Attempt.job_id)
+                           .where(Attempt.status.in_(ACTIVE_ATTEMPT_STATUSES))
+                           .group_by(Attempt.project_id, Job.kind)).all()
+    out: dict[tuple[str, str], int] = {}
+    for pid, kind, n in rows:
+        key = (pid, family(kind))
+        out[key] = out.get(key, 0) + n
+    return out
+
+
+def _next_candidate(session: Session, full_lanes: set[tuple[str, str]],
+                    full_families: set[str]) -> tuple[Job, Project] | None:
     q = (select(Job, Project).join(Project, Project.id == Job.project_id)
          .where(Job.status == JobStatus.QUEUED.value, Job.current_attempt_id.is_(None),
                 (Job.not_before.is_(None)) | (Job.not_before <= func.now()))
          .order_by(Project.last_admitted_at.asc().nulls_first(), Job.created_at, Job.id)
          .limit(1).with_for_update(of=Job, skip_locked=True))
-    if full_projects:
-        q = q.where(Job.project_id.not_in(full_projects))
+    for fam in full_families:
+        q = q.where(Job.kind.not_in(_FAMILY_KINDS[fam]))
+    for pid, fam in full_lanes:
+        if fam not in full_families:
+            q = q.where(not_(and_(Job.project_id == pid, Job.kind.in_(_FAMILY_KINDS[fam]))))
     row = session.execute(q).first()
     return (row[0], row[1]) if row else None
+
+
+def _build_image_input(ctx: Context, session: Session, job: Job, attempt: Attempt) -> dict:
+    """The h3image worker's /run input: the references travel inline (RunPod's /run limit is 10 MB)."""
+    params = ImageParams.model_validate(job.params)
+    images = []
+    if job.reference_upload_ids:
+        uploads = {u.id: u for u in session.scalars(select(Upload).where(Upload.id.in_(job.reference_upload_ids)))}
+        for uid in job.reference_upload_ids:
+            data = ctx.storage.get_bytes(uploads[uid].object_key)
+            if data is None:
+                raise ConfigError(f"reference upload {uid} is missing from storage")
+            images.append(base64.b64encode(data).decode())
+    inp = {"task": JobKind(job.kind).value, "prompt": params.prompt, "size": params.size,
+           "job_id": job.id, "attempt_id": attempt.id}
+    if params.seed is not None:
+        inp["seed"] = params.seed
+    if images:
+        inp["images"] = images
+    return inp
 
 
 def _build_input(ctx: Context, session: Session, job: Job, attempt: Attempt) -> dict:
     s = ctx.settings
     kind = JobKind(job.kind)
+    if kind in IMAGE_KINDS:
+        return _build_image_input(ctx, session, job, attempt)
     refs: list[ReferenceInput] = []
     if job.reference_upload_ids:
         uploads = {u.id: u for u in session.scalars(select(Upload).where(Upload.id.in_(job.reference_upload_ids)))}
@@ -114,15 +161,21 @@ def admit(ctx: Context) -> list[Admitted]:
     admitted: list[Admitted] = []
     with ctx.sessions.begin() as session:
         session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": ADMIT_LOCK_KEY})
-        total, per_project = active_counts(session)
-        free = ctx.settings.max_active_renders - total
+        lanes = active_lane_counts(session)
+        free = {VIDEO: ctx.settings.max_active_renders, IMAGE: ctx.settings.max_active_images}
+        for (_, fam), n in lanes.items():
+            free[fam] -= n
         caps = dict(session.execute(select(Project.id, Project.max_active)).all())
-        full = {pid for pid, n in per_project.items() if n >= caps.get(pid, 1)}
-        while free > 0:
-            cand = _next_candidate(session, full)
+        full = {lane for lane, n in lanes.items() if n >= caps.get(lane[0], 1)}
+        while True:
+            full_families = {fam for fam, n in free.items() if n <= 0}
+            if len(full_families) == len(free):
+                break
+            cand = _next_candidate(session, full, full_families)
             if cand is None:
                 break
             job, project = cand
+            fam = family(job.kind)
             try:
                 endpoint = ctx.settings.endpoint_for(JobKind(job.kind))
             except ConfigError as exc:
@@ -140,11 +193,19 @@ def admit(ctx: Context) -> list[Admitted]:
             job.not_before = None
             project.last_admitted_at = utcnow()
             session.flush()
-            admitted.append(Admitted(attempt.id, job.id, endpoint, _build_input(ctx, session, job, attempt)))
-            free -= 1
-            per_project[project.id] = per_project.get(project.id, 0) + 1
-            if per_project[project.id] >= project.max_active:
-                full.add(project.id)
+            try:
+                job_input = _build_input(ctx, session, job, attempt)
+            except ConfigError as exc:
+                attempt.status, attempt.error_type, attempt.error = AttemptStatus.FAILED.value, "invalid_input", str(exc)
+                attempt.finished_at = utcnow()
+                service.on_attempt_failed(job, attempt)
+                continue
+            admitted.append(Admitted(attempt.id, job.id, endpoint, job_input))
+            free[fam] -= 1
+            lane = (project.id, fam)
+            lanes[lane] = lanes.get(lane, 0) + 1
+            if lanes[lane] >= project.max_active:
+                full.add(lane)
     for a in admitted:
         log.info("admitted job %s as attempt %s on %s", a.job_id, a.attempt_id, a.endpoint)
     return admitted
@@ -234,6 +295,7 @@ def reconcile_attempt(ctx: Context, attempt_id: str) -> str | None:
         snap = session.get(Attempt, attempt_id)
         if snap is None:
             return None
+        snap_kind = JobKind(session.scalar(select(Job.kind).where(Job.id == snap.job_id)))
         session.expunge(snap)
     if snap.status not in ACTIVE_ATTEMPT_STATUSES:
         return snap.status
@@ -258,6 +320,8 @@ def reconcile_attempt(ctx: Context, attempt_id: str) -> str | None:
         log.warning("status poll for attempt %s failed: %s", attempt_id, exc)
         return snap.status
     rp_status = None if st is None else st.get("status")
+    if snap_kind in IMAGE_KINDS:
+        return _reconcile_image(ctx, snap, st, rp_status)
     out = None
     if rp_status is None or rp_status in ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
         # Look for outputs before taking the lock: a lost complete callback is settled from storage.
@@ -290,6 +354,67 @@ def reconcile_attempt(ctx: Context, attempt_id: str) -> str | None:
             else:
                 service.fail_attempt(job, att, error_type=f"runpod_{rp_status.lower()}", retryable=True,
                                      message=str(st.get("error") or rp_status)[:2000])
+        return att.status
+
+
+@dataclass(frozen=True)
+class _StoredImage:
+    key: str
+    sha256: str
+    size: int
+
+
+def _store_image_output(ctx: Context, attempt: Attempt, output) -> _StoredImage | str:
+    """Decode the h3image worker's output and store the image next to the attempt. Returns it or an error."""
+    if not isinstance(output, dict):
+        return f"the worker returned no image: {str(output)[:300]}"
+    if output.get("error"):
+        return str(output["error"])
+    try:
+        data = base64.b64decode(output.get("image") or "", validate=True)
+    except (binascii.Error, ValueError):
+        return "the worker's image is not valid base64"
+    mime = service.image_mime(data)
+    if mime not in ("image/png", "image/jpeg"):
+        return "the worker's output is not a PNG or JPEG image"
+    key = service.image_output_key(attempt, mime)
+    ctx.storage.put_bytes(key, data, mime)
+    return _StoredImage(key, hashlib.sha256(data).hexdigest(), len(data))
+
+
+def _reconcile_image(ctx: Context, snap: Attempt, st: dict | None, rp_status: str | None) -> str:
+    """Image attempts settle from RunPod /status alone: the h3image worker makes no callbacks."""
+    stored = _store_image_output(ctx, snap, st.get("output")) if rp_status == "COMPLETED" else None
+    with ctx.sessions.begin() as session:
+        job = session.scalar(select(Job).where(Job.id == snap.job_id).with_for_update())
+        att = session.get(Attempt, snap.id)
+        session.refresh(att)
+        att.last_reconciled_at = utcnow()
+        att.runpod_status = rp_status or "NOT_FOUND"
+        if st is not None:
+            t = dict(att.timings or {})
+            for src, dst in (("delayTime", "runpod_delay_ms"), ("executionTime", "runpod_execution_ms")):
+                if src in st:
+                    t[dst] = st[src]
+            att.timings = t
+        if att.status not in ACTIVE_ATTEMPT_STATUSES or job.current_attempt_id != att.id:
+            return att.status
+        if rp_status == "IN_PROGRESS":
+            if att.status != AttemptStatus.RUNNING.value:
+                service.mark_image_running(job, att)
+        elif isinstance(stored, _StoredImage):
+            service.mark_image_completed(job, att, key=stored.key, sha256=stored.sha256, size=stored.size,
+                                         execution_ms=st.get("executionTime"))
+        elif rp_status == "COMPLETED":
+            service.fail_attempt(job, att, error_type="invalid_output", retryable=False, message=str(stored)[:2000])
+        elif rp_status is None:
+            service.fail_attempt(job, att, error_type="lost", retryable=True,
+                                 message="RunPod no longer knows the job; its image was never collected")
+        elif rp_status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            output = st.get("output")
+            err = st.get("error") or (output.get("error") if isinstance(output, dict) else None)
+            service.fail_attempt(job, att, error_type=f"runpod_{rp_status.lower()}", retryable=False,
+                                 message=str(err or rp_status)[:2000])
         return att.status
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, fields
 
-from runpod_render.contracts import JobKind
+from runpod_render.contracts import IMAGE_KINDS, JobKind
 
 
 class ConfigError(RuntimeError):
@@ -45,6 +45,7 @@ class Settings:
     model_revision_t2v: str = ""
     model_revision_omni: str = ""
     max_active_renders: int = 7
+    max_active_images: int = 2  # image jobs have their own global cap (and project lanes), see docs/image-jobs.md
     scheduler_interval_s: float = 2.0
     reconcile_interval_s: float = 15.0
     presign_ttl_s: int = 12 * 3600  # PUT URLs must outlive RunPod queueing + render
@@ -62,7 +63,8 @@ class Settings:
         return f"{self.public_base_url.rstrip('/')}/runpod/webhook/{self.runpod_webhook_secret}?attempt_id={attempt_id}"
 
     def endpoint_for(self, kind: JobKind) -> str:
-        ep = self.runpod_endpoint_t2v if kind == JobKind.T2V else self.runpod_endpoint_omni
+        ep = {JobKind.T2V: self.runpod_endpoint_t2v, JobKind.OMNI: self.runpod_endpoint_omni,
+              JobKind.T2I: self.runpod_endpoint_image_t2i, JobKind.EDIT: self.runpod_endpoint_image_edit}[JobKind(kind)]
         if not ep:
             raise ConfigError(f"no RunPod endpoint configured for kind {kind}")
         return ep
@@ -75,7 +77,13 @@ class Settings:
         return {label: ep for label, ep in labelled.items() if ep}
 
     def model_revision_for(self, kind: JobKind) -> str:
+        if kind in IMAGE_KINDS:
+            return ""  # the image endpoints pin their model in the RunPod console (h3image/pins.env)
         return self.model_revision_t2v if kind == JobKind.T2V else self.model_revision_omni
+
+    def max_active_for(self, kind: JobKind | str) -> int:
+        """The global cap of the kind's family (video or image)."""
+        return self.max_active_images if JobKind(kind) in IMAGE_KINDS else self.max_active_renders
 
     @classmethod
     def from_env(cls, **overrides) -> Settings:
@@ -106,6 +114,7 @@ class Settings:
             "runpod_timeout_s": ("RUNPOD_TIMEOUT_S", float),
             "runpod_execution_timeout_s": ("RUNPOD_EXECUTION_TIMEOUT_S", int),
             "max_active_renders": ("MAX_ACTIVE_RENDERS", int),
+            "max_active_images": ("MAX_ACTIVE_IMAGES", int),
             "scheduler_interval_s": ("SCHEDULER_INTERVAL_S", float),
             "reconcile_interval_s": ("RECONCILE_INTERVAL_S", float),
             "presign_ttl_s": ("PRESIGN_TTL_S", int),
