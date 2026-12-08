@@ -122,7 +122,9 @@ class ModalClient:
             return None
         except e.FunctionTimeoutError as exc:
             return {**view, "status": "TIMED_OUT", "error": f"the Modal function timed out: {exc}"[:2000]}
-        except e.TimeoutError:  # not finished yet (raised last: the two above are subclasses)
+        except (e.TimeoutError, TimeoutError):
+            # Not finished yet. Modal 1.6.4's get(timeout=0) raises the *builtin* TimeoutError here; the
+            # modal.exception one is kept for other SDK versions (raised last: the two above subclass it).
             return {**view, "status": "IN_PROGRESS" if state.get("status") == "IN_PROGRESS" else "IN_QUEUE"}
         except self._transport_errors() as exc:
             raise ModalError(f"{type(exc).__name__}: {exc}") from exc
