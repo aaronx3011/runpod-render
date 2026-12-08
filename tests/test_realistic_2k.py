@@ -8,6 +8,7 @@ import httpx
 import pytest
 from control_support import ServerThread, free_port, new_project, wait_for
 from fastapi.testclient import TestClient
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 
 from runpod_render.contracts import JobKind, Provider, RenderParams
@@ -122,6 +123,18 @@ def test_hq_jobs_have_their_own_pool(make_ctx):
     assert real.job_input["upload"]["lossless_url"] and "draft-lossless.mkv" in real.job_input["upload"]["lossless_url"]
     assert real.job_input["references"][0]["media_type"] == "image"
     assert scheduler.tick(ctx) == []  # the second real job waits for the B200 slot
+    # Workers built before lossless_url existed refuse unknown keys: other kinds must not send it at all.
+    fast = next(a for a in admitted if a.endpoint == "fasth3-t2v")
+    assert "lossless_url" not in fast.job_input["upload"]
+    OldUploadTargets.model_validate(fast.job_input["upload"])
+
+
+class OldUploadTargets(BaseModel):
+    """UploadTargets as the FastH3 worker images before PR #27 define it."""
+
+    model_config = ConfigDict(extra="forbid")
+    video_url: str
+    manifest_url: str
 
 
 # ---------------------------------------------------------------- end to end: draft -> 2K
