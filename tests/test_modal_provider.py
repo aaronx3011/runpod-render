@@ -47,7 +47,8 @@ def fake_modal():
             self.object_id = cid
 
         def get(self, timeout=None):
-            result = state["calls"].get(self.object_id, exc.TimeoutError())
+            # Like modal 1.6.4: an unfinished call raises the *builtin* TimeoutError from get(timeout=0).
+            result = state["calls"].get(self.object_id, TimeoutError())
             if isinstance(result, BaseException):
                 raise result
             return result
@@ -116,6 +117,9 @@ def test_modal_client_status_mapping():
     state["dict"]["fc-1"].update(status="IN_PROGRESS", started_at=state["dict"]["fc-1"]["submitted_at"] + 2)
     running = client.status("h3image_t2i", "fc-1")
     assert running["status"] == "IN_PROGRESS" and running["delayTime"] == 2000
+    state["calls"]["fc-1"] = m.exception.TimeoutError()  # other SDK versions: still running, not failed
+    assert client.status("h3image_t2i", "fc-1")["status"] == "IN_PROGRESS"
+    del state["calls"]["fc-1"]
 
     state["dict"]["fc-1"]["finished_at"] = state["dict"]["fc-1"]["started_at"] + 9.5
     state["calls"]["fc-1"] = {"image": "aGk=", "mime": "image/png"}
