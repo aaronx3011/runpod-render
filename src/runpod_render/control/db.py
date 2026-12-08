@@ -108,6 +108,8 @@ class Job(Base):
     kind: Mapped[str] = mapped_column(String(10))
     # GPU provider (contracts.Provider): runpod or modal. Added in migration 0002.
     provider: Mapped[str] = mapped_column(String(20), default="runpod", server_default="runpod")
+    # real2k / fast2k: the completed job whose draft this job upscales (migration 0003).
+    source_job_id: Mapped[str | None] = mapped_column(String(40))
     params: Mapped[dict] = mapped_column(JsonB)
     reference_upload_ids: Mapped[list] = mapped_column(JsonB, default=list)
     params_hash: Mapped[str] = mapped_column(String(64))

@@ -68,6 +68,8 @@ class GenerationResult:
     video_path: Path
     render_s: float
     encode_s: float = 0.0
+    # A lossless copy of the video for a later 2K step (REAL drafts); uploaded when the job has a lossless_url.
+    lossless_path: Path | None = None
 
 
 class Generator(Protocol):
@@ -173,10 +175,16 @@ class WorkerRuntime:
             timings = StageTimings(model_load_s=self.generator.load_s if cold else None, fetch_inputs_s=fetch_s,
                                    render_s=result.render_s, encode_s=result.encode_s, cold_start=cold)
             self._put(str(inp.upload.video_url), video, "video/mp4")
+            lossless = {}
+            if result.lossless_path is not None and inp.upload.lossless_url is not None:
+                data = result.lossless_path.read_bytes()
+                self._put(str(inp.upload.lossless_url), data, "video/x-matroska")
+                lossless = {"lossless_sha256": hashlib.sha256(data).hexdigest(), "lossless_bytes": len(data)}
+                del data
             manifest = Manifest(
                 job_id=inp.job_id, attempt_id=inp.attempt_id, kind=inp.kind, model_revision=inp.model_revision,
                 params=inp.params, reference_sha256=[r.sha256 for r in inp.references], video_sha256=video_sha,
-                video_bytes=len(video), worker_id=self.worker_id, runpod_job_id=job["id"],
+                video_bytes=len(video), **lossless, worker_id=self.worker_id, runpod_job_id=job["id"],
                 image_tag=self.image_tag, timings=timings, created_at=datetime.now(UTC).isoformat())
             manifest_bytes = manifest.model_dump_json(indent=2).encode()
             self._put(str(inp.upload.manifest_url), manifest_bytes, "application/json")

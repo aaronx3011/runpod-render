@@ -19,8 +19,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import (
+    HQ_KINDS,
     IMAGE_KINDS,
     MAX_IMAGE_REFERENCES,
+    MAX_REFERENCES_BY_TYPE,
+    MIN_FRAMES,
+    UPSCALE_INPUT_SIZE,
+    UPSCALE_KINDS,
     AttemptStatus,
     ClaimRequest,
     ImageParams,
@@ -52,6 +57,10 @@ from .storage import Storage
 log = logging.getLogger("runpod_render.control")
 
 TERMINAL_JOB_STATUSES = (JobStatus.COMPLETED.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value)
+# A REAL job's lossless draft, next to its video.mp4 (UploadTargets.lossless_url).
+LOSSLESS_NAME = "draft-lossless.mkv"
+# Jobs whose video a 2K job can upscale (all render 1344x768 drafts with audio).
+UPSCALE_SOURCE_KINDS = (JobKind.REAL.value, JobKind.T2V.value, JobKind.OMNI.value)
 
 
 # ---------------------------------------------------------------- keys and hashing
@@ -82,6 +91,8 @@ def params_hash(req: SubmitJobRequest) -> str:
     """Canonical hash of everything that determines the render (defaults applied)."""
     canonical = {"kind": req.kind.value, "params": req.params.model_dump(mode="json"),
                  "references": list(req.reference_upload_ids)}
+    if req.source_job_id:  # only when set, so hashes of older jobs stay valid
+        canonical["source_job_id"] = req.source_job_id
     return _hash(canonical, Provider(req.provider))
 
 
@@ -158,23 +169,75 @@ def submit_job(session: Session, storage: Storage | None, project: Project,
     """Create the job, or return the existing one for the same operation_id. (job, created)."""
     if req.kind in IMAGE_KINDS:
         raise Unprocessable("image jobs (t2i, edit) are submitted through the compat API's /runpod/v2 facade")
+    phash = params_hash(req)
+    existing = session.scalar(select(Job).where(Job.project_id == project.id, Job.operation_id == req.operation_id))
+    if existing is not None:  # idempotent replay: answer before resolving the source again
+        if existing.params_hash != phash:
+            raise Conflict("operation_id already used with different parameters")
+        return existing, False
+    upload_ids = list(req.reference_upload_ids)
+    if req.source_job_id and req.kind not in UPSCALE_KINDS:
+        raise Unprocessable("source_job_id is only valid for real2k and fast2k jobs")
+    if req.kind in HQ_KINDS:
+        _check_hq_params(req)
+    if req.kind in UPSCALE_KINDS:
+        if bool(req.source_job_id) == bool(upload_ids):
+            raise Unprocessable(f"a {req.kind} job takes either source_job_id or one video upload, not both")
+        if req.source_job_id:
+            upload_ids = [source_upload(session, storage, project, req.source_job_id).id]
     return _insert_job(session, project, req.operation_id, req.kind, req.params.model_dump(mode="json"),
-                       list(req.reference_upload_ids), params_hash(req), storage=storage,
-                       provider=Provider(req.provider))
+                       upload_ids, phash, storage=storage, provider=Provider(req.provider),
+                       source_job_id=req.source_job_id)
+
+
+def _check_hq_params(req: SubmitJobRequest) -> None:
+    width, height = UPSCALE_INPUT_SIZE
+    if (req.params.width, req.params.height) != (width, height) or req.params.num_frames != MIN_FRAMES:
+        raise Unprocessable(f"{req.kind} jobs render {width}x{height}, {MIN_FRAMES} frames (5.2 s) only")
+
+
+def source_upload(session: Session, storage: Storage | None, project: Project, source_job_id: str) -> Upload:
+    """The draft of a completed job as an upload the 2K job references: a REAL job's lossless draft when it has
+    one, else its video.mp4. The upload points at the job's output in place (nothing is copied)."""
+    source = session.scalar(select(Job).where(Job.id == source_job_id, Job.project_id == project.id))
+    if source is None:
+        raise Unprocessable(f"unknown source job {source_job_id}")
+    if source.kind not in UPSCALE_SOURCE_KINDS:
+        raise Unprocessable(f"a {source.kind} job has no draft to upscale; use a real, t2v or omni job")
+    if source.status != JobStatus.COMPLETED.value or not source.result_video_key:
+        raise Unprocessable(f"source job {source_job_id} is {source.status}, not completed")
+    key, content_type, sha = source.result_video_key, "video/mp4", source.result_video_sha256
+    if storage is not None and source.result_manifest_key:
+        raw = storage.get_bytes(source.result_manifest_key)
+        manifest = Manifest.model_validate_json(raw) if raw else None
+        lossless = source.result_video_key.rsplit("/", 1)[0] + "/" + LOSSLESS_NAME
+        if manifest is not None and manifest.lossless_sha256 and storage.head(lossless) is not None:
+            key, content_type, sha = lossless, "video/x-matroska", manifest.lossless_sha256
+    existing = session.scalar(select(Upload).where(Upload.project_id == project.id, Upload.object_key == key)
+                              .limit(1))
+    if existing is not None:
+        return existing
+    upload = Upload(id=new_id("upl"), project_id=project.id, media_type="video", content_type=content_type,
+                    sha256=sha, object_key=key)
+    session.add(upload)
+    session.flush()
+    return upload
 
 
 def _insert_job(session: Session, project: Project, operation_id: str, kind: JobKind, params: dict,
                 upload_ids: list[str], phash: str, *, storage: Storage | None,
-                provider: Provider = Provider.RUNPOD) -> tuple[Job, bool]:
+                provider: Provider = Provider.RUNPOD, source_job_id: str | None = None) -> tuple[Job, bool]:
     req = _JobSpec(operation_id, kind, upload_ids)
     existing = session.scalar(select(Job).where(Job.project_id == project.id, Job.operation_id == req.operation_id))
     if existing is not None:
         if existing.params_hash != phash:
             raise Conflict("operation_id already used with different parameters")
         return existing, False
+    if req.kind == JobKind.REAL and not req.reference_upload_ids:
+        raise Unprocessable("real jobs need references: at least one image or video upload")
     if req.reference_upload_ids:
-        if req.kind not in (JobKind.OMNI, JobKind.EDIT):
-            raise Unprocessable("reference_upload_ids are only valid for omni and edit jobs")
+        if req.kind not in (JobKind.OMNI, JobKind.EDIT) and req.kind not in HQ_KINDS:
+            raise Unprocessable("reference_upload_ids are only valid for omni, edit, real, real2k and fast2k jobs")
         uploads = {u.id: u for u in session.scalars(select(Upload).where(
             Upload.project_id == project.id, Upload.id.in_(req.reference_upload_ids)))}
         for uid in req.reference_upload_ids:
@@ -183,10 +246,11 @@ def _insert_job(session: Session, project: Project, operation_id: str, kind: Job
                 raise Unprocessable(f"unknown upload {uid}")
             if storage is not None and storage.head(up.object_key) is None:
                 raise Unprocessable(f"upload {uid} has not been uploaded yet")
+        _check_hq_references(req.kind, [uploads[uid].media_type for uid in req.reference_upload_ids])
     job = Job(id=new_id("job"), project_id=project.id, operation_id=req.operation_id, kind=req.kind.value,
               params=params, reference_upload_ids=list(req.reference_upload_ids),
               params_hash=phash, status=JobStatus.QUEUED.value, current_fence=0, attempt_count=0,
-              provider=Provider(provider).value)
+              provider=Provider(provider).value, source_job_id=source_job_id)
     # Concurrent duplicate submits race on uq_jobs_project_operation; use a savepoint so the
     # loser can read the winner's row instead of failing.
     try:
@@ -202,6 +266,19 @@ def _insert_job(session: Session, project: Project, operation_id: str, kind: Job
             raise Conflict("operation_id already used with different parameters") from None
         return existing, False
     return job, True
+
+
+def _check_hq_references(kind: JobKind, media: list[str]) -> None:
+    if kind in UPSCALE_KINDS and media != ["video"]:
+        raise Unprocessable(f"a {kind} job takes exactly one video upload: the 1344x768 draft")
+    if kind == JobKind.REAL:
+        if "continuation" in media:
+            raise Unprocessable("real jobs take no continuation clip")
+        if not {"image", "video"} & set(media):
+            raise Unprocessable("real jobs need at least one image or video reference")
+        for media_type, limit in MAX_REFERENCES_BY_TYPE.items():
+            if media.count(media_type) > limit:
+                raise Unprocessable(f"at most {limit} {media_type} references")
 
 
 @dataclass(frozen=True)
@@ -291,7 +368,8 @@ def job_view(job: Job, current: Attempt | None) -> JobView:
                    status=JobStatus(job.status), created_at=job.created_at.isoformat(),
                    updated_at=job.updated_at.isoformat(), attempts=job.attempt_count, error=job.error,
                    timings=timings, stage=stage, video_sha256=job.result_video_sha256,
-                   video_bytes=job.result_video_bytes, provider=Provider(job.provider))
+                   video_bytes=job.result_video_bytes, provider=Provider(job.provider),
+                   source_job_id=job.source_job_id)
 
 
 def cancel_job(session: Session, project: Project, job_id: str) -> tuple[Job, Attempt | None]:
@@ -416,6 +494,10 @@ def verify_outputs(storage: Storage, attempt: Attempt, *, video_sha256: str | No
     expected = video_bytes if video_bytes is not None else manifest.video_bytes
     if info.size != expected or info.size != manifest.video_bytes:
         return f"video.mp4 is {info.size} bytes, expected {expected}"
+    if manifest.lossless_bytes is not None:
+        lossless = storage.head(f"{attempt.output_prefix}/{LOSSLESS_NAME}")
+        if lossless is None or lossless.size != manifest.lossless_bytes:
+            return f"{LOSSLESS_NAME} is missing or not {manifest.lossless_bytes} bytes"
     return VerifiedOutput(manifest=manifest, video_key=video_key, manifest_key=manifest_key)
 
 

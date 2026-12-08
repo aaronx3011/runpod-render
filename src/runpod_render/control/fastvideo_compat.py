@@ -13,6 +13,14 @@ the last 5, 22 or 39 frames of an earlier render, at 24 fps on the target canvas
 starts by regenerating those frames, so a shot continues in motion and sound instead of restarting from a still.
 `num_frames` counts the clip. It goes last in the reference list as media type `continuation`.
 
+What a listener renders follows its model id (COMPAT_MODEL_ID / --model-id), one listener per model:
+  fasth3 (or any other id)   t2va -> t2v job, ref2va -> omni job (FastH3, the "animated" look)
+  h3-real                    ref2va -> real job: the hyper-realistic 768p draft (B200, docs/realistic-2k.md)
+  h3-real-2k                 v2v -> real2k job: the draft at 2560x1440 with the Realism LoRA
+  open-h3-regenerate-2k      v2v -> fast2k job: the draft at 2560x1440, NVIDIA's plain 2K pass
+A v2v request carries the draft as its one `video_reference`. When those bytes are the video of a completed job of
+this project (a real, t2v or omni render), the 2K job reads that job's draft directly (a real job's lossless copy).
+
 Video jobs render on RunPod or on Modal (docs/modal.md), side by side. The routes below render on the app's
 default provider (COMPAT_PROVIDER / --provider, default runpod); the same routes under `/runpod` and `/modal`
 (`/modal/v1/videos`, ...) pick the provider explicitly. Clients that build URLs from the host only (DreamVerse
@@ -41,6 +49,7 @@ never behind the public reverse proxy.
 
 import base64
 import binascii
+import hashlib
 import logging
 import re
 import time
@@ -56,6 +65,8 @@ from runpod_render.contracts import (
     MAX_IMAGE_REFERENCES,
     MAX_REFERENCES,
     MAX_REFERENCES_BY_TYPE,
+    MIN_FRAMES,
+    UPSCALE_INPUT_SIZE,
     ImageParams,
     JobKind,
     JobStatus,
@@ -77,6 +88,10 @@ _STATUS = {JobStatus.QUEUED.value: "queued", JobStatus.RUNNING.value: "in_progre
 # FastVideo task names for the models we serve (None: decided by whether references are present).
 _T2V_TASKS = {None, "t2v", "t2va"}
 _REF_TASKS = {None, "ref2v", "ref2va"}
+_V2V_TASKS = {None, "v2v"}
+# Model ids with their own workflow (docs/realistic-2k.md); every other id is FastH3 (t2v / omni).
+REAL_MODEL_ID = "h3-real"
+UPSCALE_MODEL_IDS = {"h3-real-2k": JobKind.REAL2K, "open-h3-regenerate-2k": JobKind.FAST2K}
 # (media type, request field, URL key) in the order FastVideo's Ref2VA pipeline reads them.
 _REFERENCE_FIELDS = (("image", "image_reference", "image_url"), ("video", "video_reference", "video_url"),
                      ("audio", "audio_reference", "audio_url"))
@@ -222,28 +237,53 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
     def healthz():
         return {"ok": True}
 
+    def _kind_for(task, refs: list) -> JobKind:
+        if model_id in UPSCALE_MODEL_IDS:
+            if task not in _V2V_TASKS:
+                raise service.ServiceError(f"{model_id} serves task v2v only, not {task!r}")
+            if [r[0] for r in refs] != ["video"]:
+                raise service.ServiceError(f"{model_id} takes exactly one video_reference: the 1344x768 draft")
+            return UPSCALE_MODEL_IDS[model_id]
+        if model_id == REAL_MODEL_ID:
+            if task not in _REF_TASKS or not refs:
+                raise service.ServiceError(f"{model_id} serves task ref2va only, with at least one image or video "
+                                           "reference")
+            if any(r[0] == "continuation" for r in refs):
+                raise service.ServiceError(f"{model_id} takes no continuation_video")
+            return JobKind.REAL
+        return JobKind.OMNI if refs else JobKind.T2V
+
+    def _params(body: dict, kind: JobKind) -> RenderParams:
+        width, height = UPSCALE_INPUT_SIZE
+        size = {"width": body.get("width", width), "height": body.get("height", height),
+                "num_frames": body.get("num_frames", MIN_FRAMES)}
+        if kind in UPSCALE_MODEL_IDS.values():  # the draft decides the size; the output is always 2560x1440
+            size = {"width": width, "height": height, "num_frames": MIN_FRAMES}
+        try:
+            return RenderParams(prompt=body.get("prompt") or "", **size,
+                                **({"seed": body["seed"]} if body.get("seed") is not None else {}),
+                                **({"negative_prompt": body["negative_prompt"]} if body.get("negative_prompt") else {}))
+        except ValidationError as exc:
+            msgs = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors())
+            raise service.ServiceError(f"invalid request: {msgs}") from None
+
     def _submit(body: dict, provider: Provider = Provider.RUNPOD) -> str:
         if not isinstance(body, dict):
             raise service.ServiceError("the request body must be a JSON object")
         task = body.get("task")
         refs = parse_references(body)
+        if body.get("model") not in (None, model_id):
+            raise service.ServiceError(f"this server serves {model_id}, not {body.get('model')}")
+        if model_id in UPSCALE_MODEL_IDS or model_id == REAL_MODEL_ID:
+            return _submit_hq(_kind_for(task, refs), body, refs, provider)
         if refs and task not in _REF_TASKS:
             raise service.ServiceError(f"task {task!r} takes no references (use ref2va, or no task)")
         if not refs and task not in _T2V_TASKS:
             if task in _REF_TASKS:
                 raise service.ServiceError(f"task {task!r} needs at least one image or video reference")
             raise service.ServiceError(f"task {task!r} is not served here (t2va and ref2va only)")
-        if body.get("model") not in (None, model_id):
-            raise service.ServiceError(f"this server serves {model_id}, not {body.get('model')}")
-        try:
-            params = RenderParams(prompt=body.get("prompt") or "", width=body.get("width", 1344),
-                                  height=body.get("height", 768), num_frames=body.get("num_frames", 124),
-                                  **({"seed": body["seed"]} if body.get("seed") is not None else {}),
-                                  **({"negative_prompt": body["negative_prompt"]} if body.get("negative_prompt") else {}))
-        except ValidationError as exc:
-            msgs = "; ".join(f"{'.'.join(str(x) for x in e['loc'])}: {e['msg']}" for e in exc.errors())
-            raise service.ServiceError(f"invalid request: {msgs}") from None
-        kind = JobKind.OMNI if refs else JobKind.T2V
+        kind = _kind_for(task, refs)
+        params = _params(body, kind)
         c = get_ctx()
         if provider not in c.settings.providers_for(kind):
             what = "reference-to-video" if kind == JobKind.OMNI else "text-to-video"
@@ -255,6 +295,31 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
                           for media_type, content_type, data in refs]
             req = SubmitJobRequest(operation_id=f"compat-{uuid.uuid4().hex}", kind=kind, params=params,
                                    reference_upload_ids=upload_ids, provider=provider)
+            job, _ = service.submit_job(session, c.storage, proj, req)
+            return job.id
+
+    def _submit_hq(kind: JobKind, body: dict, refs: list, provider: Provider) -> str:
+        """real, real2k and fast2k jobs. A 2K job whose draft is a completed job's video upscales that job."""
+        params = _params(body, kind)
+        c = get_ctx()
+        if provider not in c.settings.providers_for(kind):
+            env = f"{provider.value.upper()}_ENDPOINT_{'REAL' if kind == JobKind.REAL else '2K'}"
+            raise service.ServiceError(f"{model_id} is not configured on this server ({env})")
+        with c.sessions.begin() as session:
+            proj = project(session)
+            source_job_id, upload_ids = None, []
+            if kind != JobKind.REAL:
+                sha = hashlib.sha256(refs[0][2]).hexdigest()
+                source_job_id = session.scalar(
+                    select(Job.id).where(Job.project_id == proj.id, Job.result_video_sha256 == sha,
+                                         Job.status == JobStatus.COMPLETED.value,
+                                         Job.kind.in_(service.UPSCALE_SOURCE_KINDS))
+                    .order_by(Job.finished_at.desc()).limit(1))
+            if source_job_id is None:
+                upload_ids = [service.store_reference(session, c.storage, proj, media_type, content_type, data).id
+                              for media_type, content_type, data in refs]
+            req = SubmitJobRequest(operation_id=f"compat-{uuid.uuid4().hex}", kind=kind, params=params,
+                                   reference_upload_ids=upload_ids, provider=provider, source_job_id=source_job_id)
             job, _ = service.submit_job(session, c.storage, proj, req)
             return job.id
 
