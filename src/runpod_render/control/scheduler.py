@@ -173,7 +173,11 @@ def _build_input(ctx: Context, session: Session, job: Job, attempt: Attempt) -> 
             lossless_url=(ctx.storage.presign_put(f"{prefix}/{service.LOSSLESS_NAME}", "video/x-matroska",
                                                   s.presign_ttl_s) if kind == JobKind.REAL else None)),
         callback_base_url=s.callback_base_url)
-    return inp.model_dump(mode="json")
+    out = inp.model_dump(mode="json")
+    if out["upload"]["lossless_url"] is None:
+        # Only real jobs send it: workers built before the field existed refuse unknown keys (extra="forbid").
+        del out["upload"]["lossless_url"]
+    return out
 
 
 def admit(ctx: Context) -> list[Admitted]:
