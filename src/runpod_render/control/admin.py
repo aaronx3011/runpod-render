@@ -44,7 +44,8 @@ def _job(j: Job, project_name: str | None, current: Attempt | None) -> dict:
     params = j.params or {}
     return {"id": j.id, "project_id": j.project_id, "project": project_name, "operation_id": j.operation_id,
             "kind": j.kind, "provider": j.provider, "status": j.status, "prompt": params.get("prompt"), "params": params,
-            "references": len(j.reference_upload_ids or []), "attempts": j.attempt_count, "error": j.error,
+            "references": len(j.reference_upload_ids or []), "source_job_id": j.source_job_id,
+            "attempts": j.attempt_count, "error": j.error,
             "timings": j.timings, "video_bytes": j.result_video_bytes,
             "stage": current.stage if current else None, "progress": current.progress if current else None,
             "attempt_status": current.status if current else None,
@@ -131,6 +132,7 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
         providers = {p.value: {"active": by_provider.get(p.value, 0),
                                "max_renders": s.max_active_for(JobKind.T2V, p),
                                "max_images": s.max_active_for(JobKind.T2I, p),
+                               "max_hq": s.max_active_for(JobKind.REAL, p),
                                "kinds": [k.value for k in JobKind if p in s.providers_for(k)]}
                      for p in Provider}
         return {
@@ -224,6 +226,10 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
         ttl = c.settings.download_ttl_s
         out = {"url": c.storage.presign_get(job.result_video_key, ttl),
                "manifest_url": c.storage.presign_get(job.result_manifest_key, ttl) if job.result_manifest_key else None}
+        if job.kind == JobKind.REAL.value:  # the lossless draft the 2K step reads
+            lossless = job.result_video_key.rsplit("/", 1)[0] + "/" + service.LOSSLESS_NAME
+            if c.storage.head(lossless) is not None:
+                out["lossless_url"] = c.storage.presign_get(lossless, ttl)
         if job.kind in {k.value for k in IMAGE_KINDS}:
             # Image jobs: the reference images too, in order, so the dashboard can show what was edited.
             uploads = {u.id: u for u in session.scalars(select(Upload).where(

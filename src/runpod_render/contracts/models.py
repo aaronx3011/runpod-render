@@ -49,9 +49,27 @@ class JobKind(StrEnum):
     # MiniMax-H3-Image (docs/image-jobs.md): rendered by the h3image worker, which makes no callbacks.
     T2I = "t2i"
     EDIT = "edit"
+    # The 2K workflow (docs/realistic-2k.md), on B200s. REAL: hyper-realistic 768p draft with audio from references
+    # (MiniMax-H3 Ref2VA fine-tune Singularity + the Realism LoRA). REAL2K / FAST2K: NVIDIA's Open-H3-Regenerate-2K
+    # turns one 768p draft (a REAL, t2v or omni job, or an uploaded video) into 2560x1440 with the draft's audio;
+    # REAL2K adds the Realism LoRA and a 768p refine first, FAST2K is one plain 2K pass.
+    REAL = "real"
+    REAL2K = "real2k"
+    FAST2K = "fast2k"
 
 
 IMAGE_KINDS = frozenset({JobKind.T2I, JobKind.EDIT})
+UPSCALE_KINDS = frozenset({JobKind.REAL2K, JobKind.FAST2K})
+# Jobs on the B200 endpoints: their own caps and lanes, apart from the FastH3 video and image families.
+HQ_KINDS = frozenset({JobKind.REAL}) | UPSCALE_KINDS
+# Kinds that take reference uploads.
+REFERENCE_KINDS = frozenset({JobKind.OMNI, JobKind.EDIT, JobKind.REAL}) | UPSCALE_KINDS
+# The draft canvas the 2K model upscales (MiniMax-H3 768P) and what it outputs.
+UPSCALE_INPUT_SIZE = (1344, 768)
+UPSCALE_OUTPUT_SIZE = (2560, 1440)
+# What the B200 workers load; the control plane's MODEL_REVISION_REAL / MODEL_REVISION_2K default to these.
+REAL_MODEL_REVISION = "singularity-v2@1259cf1+realism-lora"
+UPSCALE_MODEL_REVISION = "open-h3-regenerate-2k@b4f2361"
 
 
 class Provider(StrEnum):
@@ -163,6 +181,9 @@ class UploadTargets(_Strict):
 
     video_url: HttpUrl
     manifest_url: HttpUrl
+    # REAL jobs also store their draft losslessly (draft-lossless.mkv, RGB + audio): the 2K step reads it instead of
+    # the compressed video.mp4. None for every other kind.
+    lossless_url: HttpUrl | None = None
 
 
 class WorkerJobInput(_Strict):
@@ -249,6 +270,9 @@ class Manifest(_Strict):
     reference_sha256: list[str] = []
     video_sha256: str
     video_bytes: int
+    # The lossless draft of a REAL job (UploadTargets.lossless_url), when the worker wrote one.
+    lossless_sha256: str | None = None
+    lossless_bytes: int | None = None
     worker_id: str
     runpod_job_id: str
     image_tag: str  # worker image git SHA
@@ -267,6 +291,8 @@ class SubmitJobRequest(_Strict):
     reference_upload_ids: Annotated[list[str], Field(max_length=MAX_REFERENCES + MAX_CONTINUATIONS)] = []
     # Which GPU provider renders the job (added with Modal; optional, default RunPod).
     provider: Provider = Provider.RUNPOD
+    # REAL2K / FAST2K: the completed job whose draft to upscale (instead of a video upload). Same project.
+    source_job_id: str | None = None
 
 
 class JobView(_Strict):
@@ -285,6 +311,7 @@ class JobView(_Strict):
     video_sha256: str | None = None
     video_bytes: int | None = None
     provider: Provider = Provider.RUNPOD  # added with Modal
+    source_job_id: str | None = None  # REAL2K / FAST2K: the draft job it upscales
 
 
 # Added in #489 (backward compatible: new optional fields / new models only).

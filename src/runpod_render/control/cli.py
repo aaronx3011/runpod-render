@@ -46,6 +46,9 @@ def main(argv: list[str] | None = None) -> int:
     cp2.add_argument("--port", type=int, default=8090)
     cp2.add_argument("--provider", choices=["runpod", "modal"], default=None,
                      help="where the un-prefixed /v1/videos routes render (default: COMPAT_PROVIDER or runpod)")
+    cp2.add_argument("--model-id", default=None,
+                     help="the model this listener serves: fasth3 (default: COMPAT_MODEL_ID), h3-real, h3-real-2k "
+                          "or open-h3-regenerate-2k (docs/realistic-2k.md)")
     sub.add_parser("scheduler", help="run the scheduler + reconciler (single active instance)")
     sub.add_parser("ensure-bucket", help="create the S3 bucket if missing (local stacks only)")
     args = p.parse_args(argv)
@@ -79,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
 
         from .context import Context
         from .fastvideo_compat import create_compat_app
-        app = create_compat_app(Context.build(settings), default_provider=args.provider)
+        app = create_compat_app(Context.build(settings), default_provider=args.provider, model_id=args.model_id)
         uvicorn.run(app, host=args.host, port=args.port, log_config=None)
     elif args.cmd == "scheduler":
         from .context import Context

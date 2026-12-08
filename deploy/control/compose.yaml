@@ -5,7 +5,7 @@
 #   ~/.config/runpod-render/control.env    (template: deploy/control/control.env.example)
 # The workflow sets IMAGE_TAG to the git SHA it built, then runs, in order:
 #   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml run --rm migrate
-#   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml up -d --wait api fastvideo fastvideo-modal scheduler
+#   docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml up -d --wait api fastvideo fastvideo-modal fastvideo-real fastvideo-real-2k fastvideo-2k scheduler
 # (--env-file also supplies CONTROL_API_BIND for the port mapping.)
 name: runpod-render-control
 
@@ -57,6 +57,44 @@ services:
     command: ["python", "-m", "runpod_render.control", "compat-api", "--host", "0.0.0.0", "--port", "8090",
               "--provider", "modal"]
     ports: ["${CONTROL_COMPAT_MODAL_BIND:-127.0.0.1:18091}:8090"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  # The realistic / 2K workflow (docs/realistic-2k.md), one listener per model id, because DreamVerse's client
+  # drops URL path prefixes. COMPAT_HQ_PROVIDER: modal (default) or runpod. Private addresses only.
+  fastvideo-real:
+    <<: *control
+    command: ["python", "-m", "runpod_render.control", "compat-api", "--host", "0.0.0.0", "--port", "8090",
+              "--provider", "${COMPAT_HQ_PROVIDER:-modal}", "--model-id", "h3-real"]
+    ports: ["${CONTROL_COMPAT_REAL_BIND:-127.0.0.1:18092}:8090"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  fastvideo-real-2k:
+    <<: *control
+    command: ["python", "-m", "runpod_render.control", "compat-api", "--host", "0.0.0.0", "--port", "8090",
+              "--provider", "${COMPAT_HQ_PROVIDER:-modal}", "--model-id", "h3-real-2k"]
+    ports: ["${CONTROL_COMPAT_REAL_2K_BIND:-127.0.0.1:18093}:8090"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  fastvideo-2k:
+    <<: *control
+    command: ["python", "-m", "runpod_render.control", "compat-api", "--host", "0.0.0.0", "--port", "8090",
+              "--provider", "${COMPAT_HQ_PROVIDER:-modal}", "--model-id", "open-h3-regenerate-2k"]
+    ports: ["${CONTROL_COMPAT_2K_BIND:-127.0.0.1:18094}:8090"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8090/healthz',timeout=3)"]
       interval: 10s

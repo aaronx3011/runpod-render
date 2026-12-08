@@ -1,11 +1,16 @@
 """Modal workers: the RunPod endpoints, on Modal, side by side with RunPod.
 
-Four Functions in the app `render-modal`, one per RunPod endpoint, running the same worker images:
+Functions in the app `render-modal`, one per RunPod endpoint, running the same worker images:
 
   fasth3_t2v        FastH3 text-to-video        ghcr.io/aaronx3011/runpod-render-worker   (RENDER_KIND=t2v)
   fasth3_omni       FastH3 Omni (Ref2VA)        ghcr.io/aaronx3011/runpod-render-worker   (RENDER_KIND=omni)
   h3image_t2i       MiniMax-H3-Image t2i        ghcr.io/aaronx3011/runpod-render-h3image  (ENDPOINT_TASK=t2i)
   h3image_edit      MiniMax-H3-Image edit       ghcr.io/aaronx3011/runpod-render-h3image  (ENDPOINT_TASK=edit)
+
+and the realistic / 2K workflow on B200s (docs/realistic-2k.md), built here from NVlabs/Sana + diffusers:
+
+  h3_real           Singularity + Realism LoRA 768p draft with audio     (job kind real)
+  h3_upscale_2k     Open-H3-Regenerate-2K to 2560x1440                    (job kinds real2k, fast2k)
 
 The control plane starts a job with `Function.spawn({"input": <the RunPod job input>, "submitted_at": t})` and
 polls the FunctionCall (src/runpod_render/control/modal_backend.py). The input is exactly what the RunPod
@@ -32,6 +37,7 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import modal
 
@@ -81,6 +87,43 @@ prepare_image = (
 )
 
 _COMMON_ENV = {"HF_HUB_OFFLINE": "1", "HF_CACHE_ROOT": HF_CACHE, "PYTHONUNBUFFERED": "1"}
+
+
+# The realistic / 2K workflow: its own image (torch 2.11 / CUDA 13, diffusers main, NVlabs/Sana's
+# Open-H3-Regenerate-2K code) and weights in the same Volume (src/runpod_render/worker/hq_weights.py).
+HQ_GPU = "B200"
+MAX_HQ_CONTAINERS = 2  # per Function; the control plane's MODAL_MAX_ACTIVE_HQ caps both together
+HQ_TIMEOUT_S = 1800  # cold load (~1-2 min) + a 50-step draft (~8 min) or a 2K job (~3 min), with margin
+HQ_SCALEDOWN_S = 120  # a B200 idles at ~$6/h
+SANA_COMMIT = "b4f23614124de8333141ca08ecf847b81db8dd5b"  # NVlabs/Sana, 2026-11-30 (UPSCALE_MODEL_REVISION)
+DIFFUSERS_COMMIT = "e502c0c5da3d25121e17942b795197dcfdb10bad"  # main, 2026-12-07: MiniMax-H3 modular pipelines
+SANA_CODE = "/opt/sana/models/Open-H3-Regenerate-2K"
+_CU130 = "--extra-index-url https://download.pytorch.org/whl/cu130"
+_PACKAGE = Path(__file__).resolve().parent.parent / "src" / "runpod_render"
+hq_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git", "ffmpeg")
+    .pip_install("torch==2.11.0", "torchvision==0.26.0", "torchaudio==2.11.0",
+                 index_url="https://download.pytorch.org/whl/cu130")
+    .run_commands(
+        "git clone --filter=blob:none --no-checkout https://github.com/NVlabs/Sana.git /opt/sana",
+        f"cd /opt/sana && git sparse-checkout set models/Open-H3-Regenerate-2K && git checkout {SANA_COMMIT}",
+        "printf 'torch==2.11.0\\ntorchvision==0.26.0\\ntorchaudio==2.11.0\\n' > /tmp/pin.txt",
+        f"pip install -c /tmp/pin.txt {_CU130} 'diffusers @ git+https://github.com/huggingface/diffusers@{DIFFUSERS_COMMIT}'"
+        " transformers==5.6.0 accelerate safetensors huggingface_hub kernels==0.14.0 av==16.1.0 einops numpy",
+        # open_h3 imports its fast-path kernels even on the standard forward. --no-deps keeps torch 2.11.
+        "pip install -c /tmp/pin.txt 'apache-tvm-ffi>=0.1.12,<0.2' torch-c-dlpack-ext"
+        " 'nvidia-cutlass-dsl[cu13]==4.6.2' cuda-python==13.4.4"
+        " && pip install --no-deps triton==3.7.0 flash-attn-4==4.0.0b27 quack-kernels==0.6.4",
+        # Last, as in the tested image (peft takes triton back to 3.6; the standard forward does not mind).
+        "pip install imageio-ffmpeg==0.5.1 sentencepiece protobuf peft==0.21.2 'pydantic>=2.7,<3' 'httpx>=0.27'",
+        f"cd {SANA_CODE} && python -c 'import open_h3.pipeline, open_h3.standard_fwd, open_h3.upscaler'",
+    )
+    .env({"PYTHONUNBUFFERED": "1", "HF_HOME": "/cache/hf"})
+    .add_local_dir(_PACKAGE, "/root/runpod_render", ignore=["**/__pycache__"])
+)
+_HQ_ENV = {"HF_HUB_OFFLINE": "1", "HQ_ROOT": "/cache", "SANA_CODE": SANA_CODE, "PYTHONUNBUFFERED": "1",
+           "IMAGE_TAG": f"modal-hq-sana-{SANA_COMMIT[:7]}", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}
 
 
 # ---------------------------------------------------------------- weights
@@ -144,6 +187,28 @@ def prune(dry_run: bool = False) -> dict:
     return report
 
 
+@app.function(image=hq_image, cpu=8, memory=32768, volumes={"/cache": cache}, timeout=4 * 3600, scaledown_window=2,
+              env={"HQ_ROOT": "/cache", "SANA_CODE": SANA_CODE})
+def prepare_hq(what: str = "all") -> dict:
+    """Fill the realistic / 2K weights (CPU only): regen2k, realism, singularity or all. Then `check_hq`."""
+    from runpod_render.worker import hq_weights
+
+    report = hq_weights.prepare(Path("/cache"), Path(SANA_CODE), what)
+    cache.commit()
+    print(report, flush=True)
+    return report
+
+
+@app.function(image=hq_image, volumes={"/cache": cache}, timeout=300, scaledown_window=2)
+def check_hq() -> dict:
+    """Which realistic / 2K weights the Volume holds (CPU, seconds)."""
+    from runpod_render.worker import hq_weights
+
+    report = hq_weights.check(Path("/cache"))
+    print(report, flush=True)
+    return report
+
+
 # ---------------------------------------------------------------- per-call state
 
 
@@ -180,15 +245,18 @@ def _retire_container() -> None:
 _runtime = None  # one WorkerRuntime (one loaded model) per container
 
 
-def _video(payload: dict) -> dict:
+def _video(payload: dict, generators: str = "runpod_render.worker.fastvideo_generator") -> dict:
+    """`generators`: the module whose from_env() builds this container's model (RENDER_KIND picks it)."""
     global _runtime
     call_id = _begin(payload)
     try:
         if _runtime is None:
-            from runpod_render.worker.fastvideo_generator import from_env
+            import importlib
+
             from runpod_render.worker.runtime import WorkerRuntime
 
-            _runtime = WorkerRuntime(from_env(), worker_id=os.environ.get("MODAL_TASK_ID"))
+            _runtime = WorkerRuntime(importlib.import_module(generators).from_env(),
+                                     worker_id=os.environ.get("MODAL_TASK_ID"))
         # Same handler as RunPod; the FunctionCall id plays the RunPod job id (claim, manifest).
         return _runtime.handle({"id": call_id, "input": payload["input"]})
     except Exception as exc:  # noqa: BLE001 - the runtime already reported the failure to the control plane
@@ -212,6 +280,24 @@ def fasth3_t2v(payload: dict) -> dict:
                              "MODEL_REVISION": MODELS["omni"][1]})
 def fasth3_omni(payload: dict) -> dict:
     return _video(payload)
+
+
+# ---------------------------------------------------------------- realistic draft and 2K (B200)
+
+_HQ = {"image": hq_image, "gpu": HQ_GPU, "cpu": 8, "memory": 262144, "volumes": {"/cache": cache},
+       "timeout": HQ_TIMEOUT_S, "max_containers": MAX_HQ_CONTAINERS, "scaledown_window": HQ_SCALEDOWN_S,
+       "retries": 0}
+_HQ_GENERATORS = "runpod_render.worker.hq_generator"
+
+
+@app.function(**_HQ, env={**_HQ_ENV, "RENDER_KIND": "real"})
+def h3_real(payload: dict) -> dict:
+    return _video(payload, _HQ_GENERATORS)
+
+
+@app.function(**_HQ, env={**_HQ_ENV, "RENDER_KIND": "upscale"})
+def h3_upscale_2k(payload: dict) -> dict:
+    return _video(payload, _HQ_GENERATORS)
 
 
 # ---------------------------------------------------------------- MiniMax-H3-Image (t2i, edit)
@@ -262,6 +348,75 @@ def h3image_t2i(payload: dict) -> dict:
 @app.function(**_IMAGE, env={**_COMMON_ENV, "ENDPOINT_TASK": "edit", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
 def h3image_edit(payload: dict) -> dict:
     return _image("edit", payload)
+
+
+# ---------------------------------------------------------------- B200 self-test (paid; no control plane)
+
+HQ_SMOKE_DIR = "/cache/drafts/hq-smoke"
+
+
+@app.function(**{**_HQ, "max_containers": 1, "timeout": 1500}, env={**_HQ_ENV, "RENDER_KIND": "real"})
+def hq_selftest_real(prompt: str, images: list[bytes], seed: int = 0) -> dict:
+    """The real generator alone on reference pictures; keeps its draft in the Volume for hq_selftest_2k."""
+    import shutil
+
+    from runpod_render.contracts import RenderParams
+    from runpod_render.worker import hq_generator
+    from runpod_render.worker.runtime import FetchedReference
+
+    out = Path(HQ_SMOKE_DIR)
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    refs = []
+    for i, data in enumerate(images):
+        (out / f"ref{i}.jpg").write_bytes(data)
+        refs.append(FetchedReference("image", out / f"ref{i}.jpg"))
+    generator = hq_generator.from_env()
+    result = generator.generate("real", RenderParams(prompt=prompt, seed=seed), refs, out)
+    cache.commit()
+    return {"load_s": round(generator.load_s, 1), "render_s": round(result.render_s, 1),
+            "encode_s": round(result.encode_s, 1), "attention": generator.attention,
+            "lossless_mb": round(result.lossless_path.stat().st_size / 1e6, 1), "video": result.video_path.read_bytes()}
+
+
+@app.function(**{**_HQ, "max_containers": 1, "timeout": 1500}, env={**_HQ_ENV, "RENDER_KIND": "upscale"})
+def hq_selftest_2k(prompt: str, kinds: list[str], seed: int = 0) -> dict:
+    """The 2K generator on hq_selftest_real's lossless draft, once per kind (the second kind runs warm)."""
+    import tempfile
+
+    from runpod_render.contracts import RenderParams
+    from runpod_render.worker import hq_generator
+    from runpod_render.worker.runtime import FetchedReference
+
+    cache.reload()
+    draft = FetchedReference("video", Path(HQ_SMOKE_DIR) / "draft-lossless.mkv")
+    generator = hq_generator.from_env()
+    report = {"load_s": round(generator.load_s, 1)}
+    for kind in kinds:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = generator.generate(kind, RenderParams(prompt=prompt, seed=seed), [draft], Path(tmp))
+            report[kind] = {"render_s": round(result.render_s, 1), "encode_s": round(result.encode_s, 1),
+                            "video": result.video_path.read_bytes()}
+    return report
+
+
+@app.local_entrypoint()
+def hq_smoke(refs: str, prompt_file: str, out: str, kinds: str = "real2k,fast2k", seed: int = 0) -> None:
+    """`modal run modal_workers/app.py::hq_smoke --refs a.jpg,b.jpg --prompt-file p.txt --out dir/name`: one real
+    draft, then each 2K kind on it. Paid: about $1.50-2 of B200 time."""
+    import json
+
+    prompt = Path(prompt_file).read_text().strip()
+    started = time.time()
+    real = hq_selftest_real.remote(prompt, [Path(p).read_bytes() for p in refs.split(",")], seed)
+    Path(f"{out}-real.mp4").write_bytes(real.pop("video"))
+    print("real:", real, f"{time.time() - started:.0f} s", flush=True)
+    big = hq_selftest_2k.remote(prompt, kinds.split(","), seed)
+    for kind in kinds.split(","):
+        Path(f"{out}-{kind}.mp4").write_bytes(big[kind].pop("video"))
+    Path(f"{out}.json").write_text(json.dumps({"real": real, "2k": big, "total_s": round(time.time() - started)},
+                                              indent=1))
+    print("2k:", big, f"total {time.time() - started:.0f} s")
 
 
 # ---------------------------------------------------------------- smoke test (paid: one GPU image)

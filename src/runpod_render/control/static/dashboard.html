@@ -44,6 +44,7 @@
   .ptag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 600; letter-spacing: .02em; }
   .ptag-runpod { color: #7c3aed; background: color-mix(in srgb, #7c3aed 12%, transparent); }
   .ptag-modal { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+  .ptag-hq { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
   .s-queued { color: var(--idle); } .s-running { color: var(--run); } .s-completed { color: var(--ok); }
   .s-failed { color: var(--bad); } .s-cancelled { color: var(--warn); }
@@ -142,6 +143,11 @@
 (() => {
   const KEY = "rr_admin_key";
   const IMAGE_KINDS = new Set(["t2i", "edit"]);
+  // The realistic / 2K workflow on B200s (docs/realistic-2k.md).
+  const HQ_KINDS = {real: "realistic 768p draft", real2k: "2K + realism", fast2k: "2K"};
+  function kindTag(kind) {
+    return HQ_KINDS[kind] ? el("span", {}, kind, " ", el("span", {class: "ptag ptag-hq", title: HQ_KINDS[kind]}, "B200")) : kind;
+  }
   const $ = (id) => document.getElementById(id);
   let selected = null, timer = null, lastOk = 0;
 
@@ -196,7 +202,7 @@
       tile("Completed (24h)", d.completed_24h), tile("Failed (24h)", d.failed_24h),
       ...Object.entries(d.providers || {}).filter(([, p]) => p.kinds.length).map(([name, p]) =>
         tile(PROVIDER[name] || name, `${p.active} active`, el("div", {class: "muted"},
-          `caps: ${p.max_renders} video · ${p.max_images} image — serves ${p.kinds.join(", ")}`))),
+          `caps: ${p.max_renders} video · ${p.max_images} image · ${p.max_hq} B200 — serves ${p.kinds.join(", ")}`))),
     );
 
     $("projects").replaceChildren(...(d.projects.length ? d.projects.map((p) =>
@@ -215,7 +221,7 @@
           j.progress != null ? el("span", {class: "bar"}, el("span", {style: `width:${Math.round(j.progress * 100)}%`})) : null);
       }
       const row = el("tr", {class: j.id === selected ? "sel" : "", onclick: () => openJob(j.id)},
-        el("td", {class: "nw"}, fmtTime(j.created_at)), el("td", {class: "nw"}, j.project || j.project_id), el("td", {class: "nw"}, j.kind, " ", providerTag(j.provider)),
+        el("td", {class: "nw"}, fmtTime(j.created_at)), el("td", {class: "nw"}, j.project || j.project_id), el("td", {class: "nw"}, kindTag(j.kind), " ", providerTag(j.provider)),
         el("td", {class: "prompt", title: j.prompt || ""}, j.prompt || "—"), el("td", {}, badge(j.status)),
         el("td", {class: "hide-sm"}, stage), el("td", {class: "num"}, j.attempts),
         el("td", {class: "num"}, j.started_at ? fmtDur(j.started_at, j.finished_at) : "—"));
@@ -350,7 +356,9 @@
       el("div", {class: "block"}, el("h3", {}, "Timeline"), timeline(j, cur)),
       el("div", {class: "block"}, el("h3", {}, "Prompt"), el("p", {class: "prompt-full"}, j.prompt || "—")),
       el("div", {class: "block"}, el("h3", {}, "Job"), kv({
-        project: j.project, operation: j.operation_id, kind: j.kind, provider: PROVIDER[j.provider] || j.provider, references: j.references,
+        project: j.project, operation: j.operation_id, kind: HQ_KINDS[j.kind] ? `${j.kind} (${HQ_KINDS[j.kind]})` : j.kind,
+        provider: PROVIDER[j.provider] || j.provider, references: j.references,
+        "upscales job": j.source_job_id ? el("a", {href: "#", onclick: (e) => { e.preventDefault(); openJob(j.source_job_id); }}, j.source_job_id) : null,
         created: fmtTime(j.created_at), started: fmtTime(j.started_at), finished: j.finished_at ? fmtTime(j.finished_at) : null,
         duration: j.started_at ? fmtDur(j.started_at, j.finished_at) : null,
         [IMAGE_KINDS.has(j.kind) ? "image" : "video"]: j.video_bytes ? fmtBytes(j.video_bytes) : null,
@@ -370,6 +378,7 @@
           : el("video", {controls: "", preload: "metadata", src: u.url});
         const links = el("div", {}, el("a", {href: u.url, target: "_blank", rel: "noopener"}, image ? "Open image" : "Download video"));
         if (u.manifest_url) links.append(" · ", el("a", {href: u.manifest_url, target: "_blank", rel: "noopener"}, "manifest"));
+        if (u.lossless_url) links.append(" · ", el("a", {href: u.lossless_url, target: "_blank", rel: "noopener"}, "lossless draft (mkv)"));
         const box = el("div", {class: "media"}, media, links);
         box.dataset.job = j.id;
         holder.append(box);

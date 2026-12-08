@@ -5,7 +5,15 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, fields
 
-from runpod_render.contracts import IMAGE_KINDS, JobKind, Provider
+from runpod_render.contracts import (
+    HQ_KINDS,
+    IMAGE_KINDS,
+    REAL_MODEL_REVISION,
+    UPSCALE_KINDS,
+    UPSCALE_MODEL_REVISION,
+    JobKind,
+    Provider,
+)
 
 
 class ConfigError(RuntimeError):
@@ -38,6 +46,9 @@ class Settings:
     # MiniMax-H3-Image endpoints: DreamVerse calls them directly; the dashboard only shows their health.
     runpod_endpoint_image_t2i: str = ""
     runpod_endpoint_image_edit: str = ""
+    # The realistic / 2K workflow on B200s (docs/realistic-2k.md): REAL drafts, and one endpoint for REAL2K + FAST2K.
+    runpod_endpoint_real: str = ""
+    runpod_endpoint_2k: str = ""
     runpod_webhook_secret: str = ""
     # Modal (modal_workers/app.py), side by side with RunPod. The SDK reads MODAL_TOKEN_ID / MODAL_TOKEN_SECRET.
     # Each endpoint is a Function name in MODAL_APP; empty disables that kind on Modal.
@@ -48,15 +59,22 @@ class Settings:
     modal_endpoint_omni: str = ""
     modal_endpoint_image_t2i: str = ""
     modal_endpoint_image_edit: str = ""
-    modal_max_active_renders: int = 7  # Modal's own caps; RunPod keeps MAX_ACTIVE_RENDERS / MAX_ACTIVE_IMAGES
+    modal_endpoint_real: str = ""
+    modal_endpoint_2k: str = ""
+    # Modal's own caps; RunPod keeps MAX_ACTIVE_RENDERS / MAX_ACTIVE_IMAGES / MAX_ACTIVE_HQ
+    modal_max_active_renders: int = 7
     modal_max_active_images: int = 2
+    modal_max_active_hq: int = 2
     admin_api_key: str = ""  # bearer key for /admin/v1 and the dashboard; empty disables them
     runpod_timeout_s: float = 10.0
     runpod_execution_timeout_s: int = 1800  # RunPod policy.executionTimeout
     model_revision_t2v: str = ""
     model_revision_omni: str = ""
+    model_revision_real: str = REAL_MODEL_REVISION
+    model_revision_2k: str = UPSCALE_MODEL_REVISION
     max_active_renders: int = 7
     max_active_images: int = 2  # image jobs have their own global cap (and project lanes), see docs/image-jobs.md
+    max_active_hq: int = 2  # REAL / REAL2K / FAST2K together (B200s), see docs/realistic-2k.md
     scheduler_interval_s: float = 2.0
     reconcile_interval_s: float = 15.0
     presign_ttl_s: int = 12 * 3600  # PUT URLs must outlive RunPod queueing + render
@@ -76,9 +94,13 @@ class Settings:
     def _endpoints(self, provider: Provider | str) -> dict[JobKind, str]:
         if Provider(provider) == Provider.MODAL:
             return {JobKind.T2V: self.modal_endpoint_t2v, JobKind.OMNI: self.modal_endpoint_omni,
-                    JobKind.T2I: self.modal_endpoint_image_t2i, JobKind.EDIT: self.modal_endpoint_image_edit}
+                    JobKind.T2I: self.modal_endpoint_image_t2i, JobKind.EDIT: self.modal_endpoint_image_edit,
+                    JobKind.REAL: self.modal_endpoint_real, JobKind.REAL2K: self.modal_endpoint_2k,
+                    JobKind.FAST2K: self.modal_endpoint_2k}
         return {JobKind.T2V: self.runpod_endpoint_t2v, JobKind.OMNI: self.runpod_endpoint_omni,
-                JobKind.T2I: self.runpod_endpoint_image_t2i, JobKind.EDIT: self.runpod_endpoint_image_edit}
+                JobKind.T2I: self.runpod_endpoint_image_t2i, JobKind.EDIT: self.runpod_endpoint_image_edit,
+                JobKind.REAL: self.runpod_endpoint_real, JobKind.REAL2K: self.runpod_endpoint_2k,
+                JobKind.FAST2K: self.runpod_endpoint_2k}
 
     def endpoint_for(self, kind: JobKind, provider: Provider | str = Provider.RUNPOD) -> str:
         ep = self._endpoints(provider)[JobKind(kind)]
@@ -95,28 +117,37 @@ class Settings:
     def dashboard_endpoints(self) -> dict[str, tuple[Provider, str]]:
         """Every endpoint the dashboard watches, by label, in display order; unset ones are absent.
 
-        RunPod labels are the kind ("t2v", "image t2i"); Modal labels carry a "modal " prefix.
+        RunPod labels are the kind ("t2v", "image t2i"); Modal labels carry a "modal " prefix. REAL2K and FAST2K
+        share one endpoint, shown once as "2k".
         """
-        labels = {JobKind.T2V: "t2v", JobKind.OMNI: "omni", JobKind.T2I: "image t2i", JobKind.EDIT: "image edit"}
+        labels = {JobKind.T2V: "t2v", JobKind.OMNI: "omni", JobKind.T2I: "image t2i", JobKind.EDIT: "image edit",
+                  JobKind.REAL: "real", JobKind.REAL2K: "2k"}
         out: dict[str, tuple[Provider, str]] = {}
         for provider in Provider:
             prefix = "" if provider == Provider.RUNPOD else f"{provider.value} "
             for kind, ep in self._endpoints(provider).items():
-                if ep:
+                if ep and kind in labels:
                     out[prefix + labels[kind]] = (provider, ep)
         return out
 
     def model_revision_for(self, kind: JobKind) -> str:
         if kind in IMAGE_KINDS:
             return ""  # the image endpoints pin their model in the RunPod console (h3image/pins.env)
+        if kind == JobKind.REAL:
+            return self.model_revision_real
+        if kind in UPSCALE_KINDS:
+            return self.model_revision_2k
         return self.model_revision_t2v if kind == JobKind.T2V else self.model_revision_omni
 
     def max_active_for(self, kind: JobKind | str, provider: Provider | str = Provider.RUNPOD) -> int:
-        """The global cap of the kind's family (video or image) on one provider."""
-        image = JobKind(kind) in IMAGE_KINDS
-        if Provider(provider) == Provider.MODAL:
-            return self.modal_max_active_images if image else self.modal_max_active_renders
-        return self.max_active_images if image else self.max_active_renders
+        """The global cap of the kind's family (video, image or hq) on one provider."""
+        kind = JobKind(kind)
+        modal = Provider(provider) == Provider.MODAL
+        if kind in IMAGE_KINDS:
+            return self.modal_max_active_images if modal else self.max_active_images
+        if kind in HQ_KINDS:
+            return self.modal_max_active_hq if modal else self.max_active_hq
+        return self.modal_max_active_renders if modal else self.max_active_renders
 
     @classmethod
     def from_env(cls, **overrides) -> Settings:
@@ -138,6 +169,8 @@ class Settings:
             "runpod_endpoint_omni": _env("RUNPOD_ENDPOINT_OMNI", ""),
             "runpod_endpoint_image_t2i": _env("RUNPOD_ENDPOINT_IMAGE_T2I", ""),
             "runpod_endpoint_image_edit": _env("RUNPOD_ENDPOINT_IMAGE_EDIT", ""),
+            "runpod_endpoint_real": _env("RUNPOD_ENDPOINT_REAL", ""),
+            "runpod_endpoint_2k": _env("RUNPOD_ENDPOINT_2K", ""),
             "runpod_webhook_secret": _env("RUNPOD_WEBHOOK_SECRET", ""),
             "modal_app": _env("MODAL_APP", "render-modal"),
             "modal_environment": _env("MODAL_ENVIRONMENT", ""),
@@ -146,17 +179,23 @@ class Settings:
             "modal_endpoint_omni": _env("MODAL_ENDPOINT_OMNI", ""),
             "modal_endpoint_image_t2i": _env("MODAL_ENDPOINT_IMAGE_T2I", ""),
             "modal_endpoint_image_edit": _env("MODAL_ENDPOINT_IMAGE_EDIT", ""),
+            "modal_endpoint_real": _env("MODAL_ENDPOINT_REAL", ""),
+            "modal_endpoint_2k": _env("MODAL_ENDPOINT_2K", ""),
             "admin_api_key": _env("ADMIN_API_KEY", ""),
             "model_revision_t2v": _env("MODEL_REVISION_T2V", fallback_rev),
             "model_revision_omni": _env("MODEL_REVISION_OMNI", fallback_rev),
+            "model_revision_real": _env("MODEL_REVISION_REAL", REAL_MODEL_REVISION),
+            "model_revision_2k": _env("MODEL_REVISION_2K", UPSCALE_MODEL_REVISION),
         }
         numeric = {
             "runpod_timeout_s": ("RUNPOD_TIMEOUT_S", float),
             "runpod_execution_timeout_s": ("RUNPOD_EXECUTION_TIMEOUT_S", int),
             "max_active_renders": ("MAX_ACTIVE_RENDERS", int),
             "max_active_images": ("MAX_ACTIVE_IMAGES", int),
+            "max_active_hq": ("MAX_ACTIVE_HQ", int),
             "modal_max_active_renders": ("MODAL_MAX_ACTIVE_RENDERS", int),
             "modal_max_active_images": ("MODAL_MAX_ACTIVE_IMAGES", int),
+            "modal_max_active_hq": ("MODAL_MAX_ACTIVE_HQ", int),
             "scheduler_interval_s": ("SCHEDULER_INTERVAL_S", float),
             "reconcile_interval_s": ("RECONCILE_INTERVAL_S", float),
             "presign_ttl_s": ("PRESIGN_TTL_S", int),

@@ -10,7 +10,8 @@ lane and the global cap are checked and consumed in one transaction.
 Tick (every SCHEDULER_INTERVAL_S):
   1. admit(): pick pending jobs fairly (project admitted longest ago first, then oldest job),
      skipping projects at their max_active, up to MAX_ACTIVE_RENDERS active attempts in total;
-     video and image jobs (docs/image-jobs.md) count in separate lanes, images against MAX_ACTIVE_IMAGES;
+     video, image (docs/image-jobs.md) and hq jobs (the B200 realistic / 2K kinds, docs/realistic-2k.md) count
+     in separate lanes, images against MAX_ACTIVE_IMAGES, hq against MAX_ACTIVE_HQ;
      each provider (RunPod, Modal: docs/modal.md) has its own global caps and its own project lanes, so a
      project renders on RunPod and on Modal at the same time;
      create each attempt (SUBMITTING, fence = job.current_fence + 1) and commit.
@@ -36,6 +37,7 @@ from sqlalchemy import and_, func, not_, select, text
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import (
+    HQ_KINDS,
     IMAGE_KINDS,
     AttemptStatus,
     ImageParams,
@@ -77,13 +79,17 @@ class Admitted:
 # ---------------------------------------------------------------- admission
 
 
-VIDEO, IMAGE = "video", "image"
-_FAMILY_KINDS = {VIDEO: [k.value for k in JobKind if k not in IMAGE_KINDS], IMAGE: [k.value for k in IMAGE_KINDS]}
+VIDEO, IMAGE, HQ = "video", "image", "hq"
+FAMILIES = (VIDEO, IMAGE, HQ)
+_FAMILY_KINDS = {VIDEO: [k.value for k in JobKind if k not in IMAGE_KINDS | HQ_KINDS],
+                 IMAGE: [k.value for k in IMAGE_KINDS], HQ: [k.value for k in HQ_KINDS]}
+_FAMILY_SAMPLE = {VIDEO: JobKind.T2V, IMAGE: JobKind.T2I, HQ: JobKind.REAL}
 
 
 def family(kind: JobKind | str) -> str:
-    """Video and image jobs have separate lanes and caps (docs/image-jobs.md)."""
-    return IMAGE if JobKind(kind) in IMAGE_KINDS else VIDEO
+    """Video, image and hq jobs have separate lanes and caps (docs/image-jobs.md, docs/realistic-2k.md)."""
+    kind = JobKind(kind)
+    return IMAGE if kind in IMAGE_KINDS else HQ if kind in HQ_KINDS else VIDEO
 
 
 def active_counts(session: Session) -> tuple[dict[tuple[str, str, str], int], dict[tuple[str, str], int]]:
@@ -163,7 +169,9 @@ def _build_input(ctx: Context, session: Session, job: Job, attempt: Attempt) -> 
         references=refs,
         upload=UploadTargets(
             video_url=ctx.storage.presign_put(f"{prefix}/video.mp4", "video/mp4", s.presign_ttl_s),
-            manifest_url=ctx.storage.presign_put(f"{prefix}/manifest.json", "application/json", s.presign_ttl_s)),
+            manifest_url=ctx.storage.presign_put(f"{prefix}/manifest.json", "application/json", s.presign_ttl_s),
+            lossless_url=(ctx.storage.presign_put(f"{prefix}/{service.LOSSLESS_NAME}", "video/x-matroska",
+                                                  s.presign_ttl_s) if kind == JobKind.REAL else None)),
         callback_base_url=s.callback_base_url)
     return inp.model_dump(mode="json")
 
@@ -175,9 +183,8 @@ def admit(ctx: Context) -> list[Admitted]:
         session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": ADMIT_LOCK_KEY})
         lanes, pools = active_counts(session)
         # Free slots per (provider, family): each provider has its own caps.
-        sample = {VIDEO: JobKind.T2V, IMAGE: JobKind.T2I}
-        free = {(p.value, fam): ctx.settings.max_active_for(sample[fam], p) - pools.get((p.value, fam), 0)
-                for p in Provider for fam in (VIDEO, IMAGE)}
+        free = {(p.value, fam): ctx.settings.max_active_for(_FAMILY_SAMPLE[fam], p) - pools.get((p.value, fam), 0)
+                for p in Provider for fam in FAMILIES}
         caps = dict(session.execute(select(Project.id, Project.max_active)).all())
         full = {lane for lane, n in lanes.items() if n >= caps.get(lane[0], 1)}
         while True:
