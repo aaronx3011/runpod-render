@@ -14,6 +14,9 @@ Clients ─► control plane (FastAPI + Postgres + scheduler)        src/runpod_
                                          R2: outputs/{project}/{job}/{attempt}/video.mp4 + manifest.json
 ```
 
+The same workers also run on **Modal**, side by side: each job picks its provider, each provider has its own caps,
+and the dashboard shows both. See [`docs/modal.md`](docs/modal.md).
+
 All cross-process payloads are in [`src/runpod_render/contracts`](src/runpod_render/contracts/models.py).
 
 ## Layout
@@ -24,6 +27,8 @@ All cross-process payloads are in [`src/runpod_render/contracts`](src/runpod_ren
 | `src/runpod_render/worker/` | GPU-agnostic runtime (claim → render → upload → complete), mock generator; FastVideo generator + image in `worker/` (#485) |
 | `src/runpod_render/control/` | Control plane: schema, API, scheduler, reconciler (#489, #491) |
 | `src/runpod_render/devstack/` | Fake RunPod queue API (with fault injection) and the end-to-end smoke test |
+| `src/runpod_render/control/modal_backend.py` | Modal client with the RunPod client's interface |
+| `modal_workers/app.py` | The four endpoints as Modal Functions (same worker images), weights Volume |
 | `devstack/compose.yaml` | Local Postgres, moto S3 (R2 stand-in), fake RunPod running the mock worker |
 
 ## Local development (no GPU, no accounts)

@@ -11,8 +11,10 @@ Tick (every SCHEDULER_INTERVAL_S):
   1. admit(): pick pending jobs fairly (project admitted longest ago first, then oldest job),
      skipping projects at their max_active, up to MAX_ACTIVE_RENDERS active attempts in total;
      video and image jobs (docs/image-jobs.md) count in separate lanes, images against MAX_ACTIVE_IMAGES;
+     each provider (RunPod, Modal: docs/modal.md) has its own global caps and its own project lanes, so a
+     project renders on RunPod and on Modal at the same time;
      create each attempt (SUBMITTING, fence = job.current_fence + 1) and commit.
-  2. submit(): POST /run per new attempt, outside any transaction. Accepted -> SUBMITTED;
+  2. submit(): POST /run (Modal: Function.spawn) per new attempt, outside any transaction. Accepted -> SUBMITTED;
      timeout/5xx -> UNCERTAIN (never resubmitted blindly); not delivered -> requeued with backoff.
 Reconcile (every RECONCILE_INTERVAL_S, and per attempt from the RunPod webhook):
   poll /status for active attempts and settle them; polling is the source of truth.
@@ -39,6 +41,7 @@ from runpod_render.contracts import (
     ImageParams,
     JobKind,
     JobStatus,
+    Provider,
     ReferenceInput,
     RenderParams,
     UploadTargets,
@@ -68,6 +71,7 @@ class Admitted:
     job_id: str
     endpoint: str
     job_input: dict
+    provider: Provider = Provider.RUNPOD
 
 
 # ---------------------------------------------------------------- admission
@@ -82,31 +86,39 @@ def family(kind: JobKind | str) -> str:
     return IMAGE if JobKind(kind) in IMAGE_KINDS else VIDEO
 
 
-def active_lane_counts(session: Session) -> dict[tuple[str, str], int]:
-    """Active attempts per (project, family)."""
-    rows = session.execute(select(Attempt.project_id, Job.kind, func.count())
+def active_counts(session: Session) -> tuple[dict[tuple[str, str, str], int], dict[tuple[str, str], int]]:
+    """Active attempts per (project, provider, family) -- the lanes -- and per (provider, family) -- the pools."""
+    rows = session.execute(select(Attempt.project_id, Attempt.provider, Job.kind, func.count())
                            .join(Job, Job.id == Attempt.job_id)
                            .where(Attempt.status.in_(ACTIVE_ATTEMPT_STATUSES))
-                           .group_by(Attempt.project_id, Job.kind)).all()
+                           .group_by(Attempt.project_id, Attempt.provider, Job.kind)).all()
+    lanes: dict[tuple[str, str, str], int] = {}
+    pools: dict[tuple[str, str], int] = {}
+    for pid, provider, kind, n in rows:
+        lanes[(pid, provider, family(kind))] = lanes.get((pid, provider, family(kind)), 0) + n
+        pools[(provider, family(kind))] = pools.get((provider, family(kind)), 0) + n
+    return lanes, pools
+
+
+def active_lane_counts(session: Session) -> dict[tuple[str, str], int]:
+    """Active attempts per (project, family), summed over providers."""
     out: dict[tuple[str, str], int] = {}
-    for pid, kind, n in rows:
-        key = (pid, family(kind))
-        out[key] = out.get(key, 0) + n
+    for (pid, _, fam), n in active_counts(session)[0].items():
+        out[(pid, fam)] = out.get((pid, fam), 0) + n
     return out
 
 
-def _next_candidate(session: Session, full_lanes: set[tuple[str, str]],
-                    full_families: set[str]) -> tuple[Job, Project] | None:
+def _next_candidate(session: Session, full_lanes: set[tuple[str, str, str]],
+                    full_pools: set[tuple[str, str]]) -> tuple[Job, Project] | None:
     q = (select(Job, Project).join(Project, Project.id == Job.project_id)
          .where(Job.status == JobStatus.QUEUED.value, Job.current_attempt_id.is_(None),
                 (Job.not_before.is_(None)) | (Job.not_before <= func.now()))
          .order_by(Project.last_admitted_at.asc().nulls_first(), Job.created_at, Job.id)
          .limit(1).with_for_update(of=Job, skip_locked=True))
-    for fam in full_families:
-        q = q.where(Job.kind.not_in(_FAMILY_KINDS[fam]))
-    for pid, fam in full_lanes:
-        if fam not in full_families:
-            q = q.where(not_(and_(Job.project_id == pid, Job.kind.in_(_FAMILY_KINDS[fam]))))
+    for provider, fam in full_pools:
+        q = q.where(not_(and_(Job.provider == provider, Job.kind.in_(_FAMILY_KINDS[fam]))))
+    for pid, provider, fam in full_lanes:
+        q = q.where(not_(and_(Job.project_id == pid, Job.provider == provider, Job.kind.in_(_FAMILY_KINDS[fam]))))
     row = session.execute(q).first()
     return (row[0], row[1]) if row else None
 
@@ -161,30 +173,32 @@ def admit(ctx: Context) -> list[Admitted]:
     admitted: list[Admitted] = []
     with ctx.sessions.begin() as session:
         session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": ADMIT_LOCK_KEY})
-        lanes = active_lane_counts(session)
-        free = {VIDEO: ctx.settings.max_active_renders, IMAGE: ctx.settings.max_active_images}
-        for (_, fam), n in lanes.items():
-            free[fam] -= n
+        lanes, pools = active_counts(session)
+        # Free slots per (provider, family): each provider has its own caps.
+        sample = {VIDEO: JobKind.T2V, IMAGE: JobKind.T2I}
+        free = {(p.value, fam): ctx.settings.max_active_for(sample[fam], p) - pools.get((p.value, fam), 0)
+                for p in Provider for fam in (VIDEO, IMAGE)}
         caps = dict(session.execute(select(Project.id, Project.max_active)).all())
         full = {lane for lane, n in lanes.items() if n >= caps.get(lane[0], 1)}
         while True:
-            full_families = {fam for fam, n in free.items() if n <= 0}
-            if len(full_families) == len(free):
+            full_pools = {pool for pool, n in free.items() if n <= 0}
+            if len(full_pools) == len(free):
                 break
-            cand = _next_candidate(session, full, full_families)
+            cand = _next_candidate(session, full, full_pools)
             if cand is None:
                 break
             job, project = cand
             fam = family(job.kind)
+            provider = Provider(job.provider)
             try:
-                endpoint = ctx.settings.endpoint_for(JobKind(job.kind))
+                endpoint = ctx.settings.endpoint_for(JobKind(job.kind), provider)
             except ConfigError as exc:
                 job.status, job.error, job.finished_at = JobStatus.FAILED.value, str(exc), utcnow()
                 continue
             fence = job.current_fence + 1
             aid = new_id("att")
             attempt = Attempt(id=aid, job_id=job.id, project_id=job.project_id, fence=fence,
-                              status=AttemptStatus.SUBMITTING.value, runpod_endpoint=endpoint,
+                              status=AttemptStatus.SUBMITTING.value, runpod_endpoint=endpoint, provider=provider.value,
                               output_prefix=output_prefix(job.project_id, job.id, aid))
             session.add(attempt)
             job.current_fence = fence
@@ -200,14 +214,14 @@ def admit(ctx: Context) -> list[Admitted]:
                 attempt.finished_at = utcnow()
                 service.on_attempt_failed(job, attempt)
                 continue
-            admitted.append(Admitted(attempt.id, job.id, endpoint, job_input))
-            free[fam] -= 1
-            lane = (project.id, fam)
+            admitted.append(Admitted(attempt.id, job.id, endpoint, job_input, provider))
+            free[(provider.value, fam)] -= 1
+            lane = (project.id, provider.value, fam)
             lanes[lane] = lanes.get(lane, 0) + 1
             if lanes[lane] >= project.max_active:
                 full.add(lane)
     for a in admitted:
-        log.info("admitted job %s as attempt %s on %s", a.job_id, a.attempt_id, a.endpoint)
+        log.info("admitted job %s as attempt %s on %s %s", a.job_id, a.attempt_id, a.provider.value, a.endpoint)
     return admitted
 
 
@@ -216,8 +230,11 @@ def admit(ctx: Context) -> list[Admitted]:
 
 def submit(ctx: Context, a: Admitted) -> AttemptStatus:
     s = ctx.settings
-    outcome = ctx.runpod.run(a.endpoint, a.job_input, webhook=s.webhook_url(a.attempt_id),
-                             execution_timeout_s=s.runpod_execution_timeout_s)
+    if a.provider == Provider.RUNPOD:
+        outcome = ctx.runpod.run(a.endpoint, a.job_input, webhook=s.webhook_url(a.attempt_id),
+                                 execution_timeout_s=s.runpod_execution_timeout_s)
+    else:
+        outcome = ctx.client(a.provider).run(a.endpoint, a.job_input)
     cancel_id: str | None = None
     with ctx.sessions.begin() as session:
         job = session.scalar(select(Job).where(Job.id == a.job_id).with_for_update())
@@ -254,15 +271,16 @@ def submit(ctx: Context, a: Admitted) -> AttemptStatus:
             log.warning("attempt %s not delivered: %s", attempt.id, outcome.reason)
         status = AttemptStatus(attempt.status)
     if cancel_id:
-        _cancel_quietly(ctx, a.endpoint, cancel_id)
+        _cancel_quietly(ctx, a.endpoint, cancel_id, a.provider)
     return status
 
 
-def _cancel_quietly(ctx: Context, endpoint: str, runpod_job_id: str) -> None:
+def _cancel_quietly(ctx: Context, endpoint: str, runpod_job_id: str,
+                    provider: Provider | str = Provider.RUNPOD) -> None:
     try:
-        ctx.runpod.cancel(endpoint, runpod_job_id)
+        ctx.client(provider).cancel(endpoint, runpod_job_id)
     except (RunPodError, httpx.HTTPError) as exc:
-        log.warning("RunPod cancel of %s failed: %s", runpod_job_id, exc)
+        log.warning("%s cancel of %s failed: %s", Provider(provider).value, runpod_job_id, exc)
 
 
 def tick(ctx: Context) -> list[Admitted]:
@@ -315,7 +333,7 @@ def reconcile_attempt(ctx: Context, attempt_id: str) -> str | None:
         handle_uncertain_without_runpod_id(ctx, snap)
         return snap.status
     try:
-        st = ctx.runpod.status(snap.runpod_endpoint, snap.runpod_job_id)
+        st = ctx.client(snap.provider).status(snap.runpod_endpoint, snap.runpod_job_id)
     except (RunPodError, httpx.HTTPError) as exc:
         log.warning("status poll for attempt %s failed: %s", attempt_id, exc)
         return snap.status

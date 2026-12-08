@@ -109,6 +109,8 @@ def create_app(ctx: Context | None = None) -> FastAPI:
     @app.post("/v1/jobs", response_model=JobView)
     def submit_job(req: SubmitJobRequest, response: Response, session: Db,
                    project: Auth, c: Ctx):
+        if req.provider not in c.settings.providers_for(req.kind):
+            raise service.Unprocessable(f"{req.kind.value} jobs are not configured on {req.provider.value} here")
         job, created = service.submit_job(session, c.storage, project, req)
         response.status_code = 201 if created else 200
         session.flush()
@@ -154,7 +156,8 @@ def create_app(ctx: Context | None = None) -> FastAPI:
                project: Auth, c: Ctx):
         job, attempt = service.cancel_job(session, project, job_id)
         if attempt is not None and attempt.runpod_job_id:
-            background.add_task(scheduler._cancel_quietly, c, attempt.runpod_endpoint, attempt.runpod_job_id)
+            background.add_task(scheduler._cancel_quietly, c, attempt.runpod_endpoint, attempt.runpod_job_id,
+                                attempt.provider)
         return _view(session, job)
 
     @app.post("/v1/uploads", response_model=CreateUploadResponse, status_code=201)

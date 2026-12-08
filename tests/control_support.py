@@ -97,6 +97,29 @@ class StubRunPod:
         pass
 
 
+@dataclass
+class StubModal(StubRunPod):
+    """In-memory ModalClient stand-in: RunPodClient's interface plus the dashboard helpers."""
+
+    logs: dict = field(default_factory=dict)  # call id -> log lines
+
+    def run(self, endpoint_id, job_input, *, webhook=None, execution_timeout_s=None):
+        from runpod_render.control.runpod import RunAccepted
+
+        self.runs.append((endpoint_id, job_input))
+        if self.outcome is not None:
+            return self.outcome
+        rid = f"fc-{len(self.runs)}"
+        self.statuses.setdefault(rid, {"id": rid, "status": "IN_QUEUE"})
+        return RunAccepted(rid)
+
+    def log_lines(self, call_id, *, follow, tail=500, timeout_s=900):
+        yield from self.logs.get(call_id, [])
+
+    def app_url(self, workspace):
+        return f"https://modal.com/apps/{workspace}/main/deployed/render-modal" if workspace else None
+
+
 def make_settings(db_url: str, s3_url: str, bucket: str, **over):
     from runpod_render.control.settings import Settings
 
@@ -166,9 +189,9 @@ def make_ctx(pg_url, s3_url, bucket):
         c.execute(text("TRUNCATE attempts, jobs, uploads, projects CASCADE"))
     made = []
 
-    def factory(runpod=None, **over):
+    def factory(runpod=None, modal=None, **over):
         ctx = Context.build(make_settings(pg_url, s3_url, bucket, **over), engine=engine,
-                            runpod=runpod or StubRunPod())
+                            runpod=runpod or StubRunPod(), modal=modal or StubModal())
         made.append(ctx)
         return ctx
 

@@ -54,6 +54,13 @@ class JobKind(StrEnum):
 IMAGE_KINDS = frozenset({JobKind.T2I, JobKind.EDIT})
 
 
+class Provider(StrEnum):
+    """Where a job's GPU work runs. Both run side by side; each has its own endpoints and caps."""
+
+    RUNPOD = "runpod"  # RunPod Serverless (worker/, h3image/)
+    MODAL = "modal"  # Modal (modal_workers/app.py), the same workers on Modal Functions
+
+
 class JobStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
@@ -258,6 +265,8 @@ class SubmitJobRequest(_Strict):
     params: RenderParams
     # Upload ids returned by POST /uploads (Omni only), in reference order.
     reference_upload_ids: Annotated[list[str], Field(max_length=MAX_REFERENCES + MAX_CONTINUATIONS)] = []
+    # Which GPU provider renders the job (added with Modal; optional, default RunPod).
+    provider: Provider = Provider.RUNPOD
 
 
 class JobView(_Strict):
@@ -275,6 +284,7 @@ class JobView(_Strict):
     stage: Stage | None = None
     video_sha256: str | None = None
     video_bytes: int | None = None
+    provider: Provider = Provider.RUNPOD  # added with Modal
 
 
 # Added in #489 (backward compatible: new optional fields / new models only).
