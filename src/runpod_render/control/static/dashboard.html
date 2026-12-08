@@ -41,6 +41,9 @@
   td.nw { white-space: nowrap; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .prompt { max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ptag { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+  .ptag-runpod { color: #7c3aed; background: color-mix(in srgb, #7c3aed 12%, transparent); }
+  .ptag-modal { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; border: 1px solid currentColor; }
   .s-queued { color: var(--idle); } .s-running { color: var(--run); } .s-completed { color: var(--ok); }
   .s-failed { color: var(--bad); } .s-cancelled { color: var(--warn); }
@@ -96,7 +99,7 @@
   <div class="tiles" id="tiles"></div>
 
   <section>
-    <h2>RunPod <span class="muted" id="rpChecked"></span></h2>
+    <h2>GPU endpoints (RunPod + Modal) <span class="muted" id="rpChecked"></span></h2>
     <table>
       <thead><tr><th>Endpoint</th><th class="num">In queue</th><th class="num">In progress</th><th>Workers</th></tr></thead>
       <tbody id="runpod"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
@@ -117,7 +120,7 @@
       <select id="fProject"><option value="">all projects</option></select>
     </h2>
     <table>
-      <thead><tr><th>Created</th><th>Project</th><th>Kind</th><th>Prompt</th><th>Status</th><th class="hide-sm">Stage</th><th class="num">Tries</th><th class="num">Duration</th></tr></thead>
+      <thead><tr><th>Created</th><th>Project</th><th>Kind / provider</th><th>Prompt</th><th>Status</th><th class="hide-sm">Stage</th><th class="num">Tries</th><th class="num">Duration</th></tr></thead>
       <tbody id="jobs" class="click"></tbody>
     </table>
   </section>
@@ -191,7 +194,9 @@
       tile("Active renders", `${d.active} / ${d.max_active}`, el("div", {class: "meter"}, el("span", {style: `width:${pct}%`}))),
       tile("Queued", c.queued || 0), tile("Running", c.running || 0),
       tile("Completed (24h)", d.completed_24h), tile("Failed (24h)", d.failed_24h),
-      tile("Endpoints", Object.keys(d.endpoints).join(" · ") || "none"),
+      ...Object.entries(d.providers || {}).filter(([, p]) => p.kinds.length).map(([name, p]) =>
+        tile(PROVIDER[name] || name, `${p.active} active`, el("div", {class: "muted"},
+          `caps: ${p.max_renders} video · ${p.max_images} image — serves ${p.kinds.join(", ")}`))),
     );
 
     $("projects").replaceChildren(...(d.projects.length ? d.projects.map((p) =>
@@ -210,7 +215,7 @@
           j.progress != null ? el("span", {class: "bar"}, el("span", {style: `width:${Math.round(j.progress * 100)}%`})) : null);
       }
       const row = el("tr", {class: j.id === selected ? "sel" : "", onclick: () => openJob(j.id)},
-        el("td", {class: "nw"}, fmtTime(j.created_at)), el("td", {class: "nw"}, j.project || j.project_id), el("td", {}, j.kind),
+        el("td", {class: "nw"}, fmtTime(j.created_at)), el("td", {class: "nw"}, j.project || j.project_id), el("td", {class: "nw"}, j.kind, " ", providerTag(j.provider)),
         el("td", {class: "prompt", title: j.prompt || ""}, j.prompt || "—"), el("td", {}, badge(j.status)),
         el("td", {class: "hide-sm"}, stage), el("td", {class: "num"}, j.attempts),
         el("td", {class: "num"}, j.started_at ? fmtDur(j.started_at, j.finished_at) : "—"));
@@ -218,16 +223,22 @@
     }) : [el("tr", {}, el("td", {colspan: 8, class: "empty"}, "No jobs match."))]));
   }
 
+  const PROVIDER = {runpod: "RunPod", modal: "Modal"};
+  function providerTag(p) { return el("span", {class: "ptag ptag-" + (p || "runpod")}, PROVIDER[p] || p || "RunPod"); }
+
   function renderRunpod(r) {
     $("rpChecked").textContent = r.checked_at ? "checked " + new Date(r.checked_at).toLocaleTimeString() : "";
     const eps = Object.entries(r.endpoints || {});
     $("runpod").replaceChildren(...(eps.length ? eps.map(([kind, e]) => {
-      if (e.error) return el("tr", {}, el("td", {}, kind, " ", el("span", {class: "muted"}, e.endpoint_id)), el("td", {colspan: 3, class: "err"}, e.error));
+      const name = el("td", {}, providerTag(e.provider), " ", kind, " ",
+        e.url ? el("a", {href: e.url, target: "_blank", rel: "noopener", class: "muted"}, `${e.app}/${e.endpoint_id}`)
+              : el("span", {class: "muted"}, e.app ? `${e.app}/${e.endpoint_id}` : e.endpoint_id));
+      if (e.error) return el("tr", {}, name, el("td", {colspan: 3, class: "err"}, e.error));
       const j = e.health.jobs || {}, w = e.health.workers || {};
       const ws = Object.entries(w).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(" · ") || "none (scaled to zero)";
-      return el("tr", {}, el("td", {}, kind, " ", el("span", {class: "muted"}, e.endpoint_id)),
+      return el("tr", {}, name,
         el("td", {class: "num"}, j.inQueue ?? 0), el("td", {class: "num"}, j.inProgress ?? 0), el("td", {}, ws));
-    }) : [el("tr", {}, el("td", {colspan: 4, class: "empty"}, "No RunPod endpoints configured."))]));
+    }) : [el("tr", {}, el("td", {colspan: 4, class: "empty"}, "No GPU endpoints configured."))]));
   }
 
   async function refresh() {
@@ -258,7 +269,7 @@
     const steps = [
       ["Submitted", j.created_at],
       ["Admitted (slot free)", a && a.created_at],
-      ["Sent to RunPod", a && a.submitted_at],
+      ["Sent to " + (PROVIDER[(a && a.provider) || j.provider] || "RunPod"), a && a.submitted_at],
       ["Worker picked it up" + (a && a.submitted_at && a.claimed_at ? ` (waited ${fmtDur(a.submitted_at, a.claimed_at)}: queue + cold start)` : ""), a && a.claimed_at],
       ["Fetching inputs", sa.fetching_inputs], ["Rendering", sa.rendering], ["Encoding", sa.encoding], ["Uploading", sa.uploading],
       [j.status === "completed" ? "Completed" : j.status === "failed" ? "Failed" : j.status === "cancelled" ? "Cancelled" : "Finished", j.finished_at],
@@ -276,7 +287,7 @@
     }));
   }
 
-  // ---- live worker log (RunPod container log, proxied by /admin/v1/jobs/{id}/logs)
+  // ---- live worker log (RunPod container log or Modal call log, proxied by /admin/v1/jobs/{id}/logs)
   let log = {job: null, ctrl: null, worker: null, stopped: false};
   function logLine(text, cls) {
     const box = $("logbox");
@@ -303,20 +314,22 @@
           try { const o = JSON.parse(data); logLine(o.line ?? data, o.source === "system" ? "lsys" : ""); } catch { if (data) logLine(data); }
         }
       }
-      logLine("— log stream ended (the worker stopped or RunPod closed the stream) —", "lsys");
+      logLine("— log stream ended (the worker stopped or the provider closed the stream) —", "lsys");
     } catch (e) { if (e.name !== "AbortError") logLine("log stream failed: " + e.message, "lerr"); }
     if (log.ctrl === ctrl) stopLog();
   }
   function syncLog(j, a) {
-    const hasWorker = a && a.worker_id;
+    const modal = a && a.provider === "modal";
+    const hasWorker = a && (a.worker_id || (modal && a.runpod_job_id));
+    const workerKey = a && (a.worker_id || a.runpod_job_id);
     if (log.job !== j.id) { stopLog(); log.job = j.id; log.worker = null; log.stopped = false; $("logbox").replaceChildren(); $("logWorker").textContent = ""; }
     $("logSec").hidden = !hasWorker;
     if (!hasWorker) return;
     const live = !["completed", "failed", "cancelled"].includes(j.status);
-    if (log.worker !== a.worker_id) {
-      log.worker = a.worker_id;
+    if (log.worker !== workerKey) {
+      log.worker = workerKey;
       if (live || !log.ctrl) {
-        if (!live) logLine("This job has finished; RunPod keeps a worker's log only while the worker is up (about 2 minutes after its last job).", "lsys");
+        if (!live && !modal) logLine("This job has finished; RunPod keeps a worker's log only while the worker is up (about 2 minutes after its last job).", "lsys");
         startLog(j.id);
       }
     }
@@ -337,7 +350,7 @@
       el("div", {class: "block"}, el("h3", {}, "Timeline"), timeline(j, cur)),
       el("div", {class: "block"}, el("h3", {}, "Prompt"), el("p", {class: "prompt-full"}, j.prompt || "—")),
       el("div", {class: "block"}, el("h3", {}, "Job"), kv({
-        project: j.project, operation: j.operation_id, kind: j.kind, references: j.references,
+        project: j.project, operation: j.operation_id, kind: j.kind, provider: PROVIDER[j.provider] || j.provider, references: j.references,
         created: fmtTime(j.created_at), started: fmtTime(j.started_at), finished: j.finished_at ? fmtTime(j.finished_at) : null,
         duration: j.started_at ? fmtDur(j.started_at, j.finished_at) : null,
         [IMAGE_KINDS.has(j.kind) ? "image" : "video"]: j.video_bytes ? fmtBytes(j.video_bytes) : null,

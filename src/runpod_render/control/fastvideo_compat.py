@@ -13,6 +13,11 @@ the last 5, 22 or 39 frames of an earlier render, at 24 fps on the target canvas
 starts by regenerating those frames, so a shot continues in motion and sound instead of restarting from a still.
 `num_frames` counts the clip. It goes last in the reference list as media type `continuation`.
 
+Video jobs render on RunPod or on Modal (docs/modal.md), side by side. The routes below render on the app's
+default provider (COMPAT_PROVIDER / --provider, default runpod); the same routes under `/runpod` and `/modal`
+(`/modal/v1/videos`, ...) pick the provider explicitly. Clients that build URLs from the host only (DreamVerse
+uses `new URL('/v1/videos', base)`) reach Modal through a second listener started with `--provider modal`.
+
 Implements the subset that client uses:
   GET    /v1/model_info                -> {"served_model_name": COMPAT_MODEL_ID}
   POST   /v1/videos                    -> {"id", "status": "queued"}        (async jobs)
@@ -22,7 +27,8 @@ Implements the subset that client uses:
   POST   /v1/videos/sync               -> waits for the render, then 302 to the MP4
 
 MiniMax-H3-Image jobs use a RunPod-shaped facade (docs/image-jobs.md), so a client written for the RunPod
-job API (DreamVerse's dv-sglang-diffusion plugin) only changes its base URL. ENDPOINT is image-t2i or image-edit:
+job API (DreamVerse's dv-sglang-diffusion plugin) only changes its base URL. ENDPOINT is image-t2i or image-edit
+(RunPod), or modal-image-t2i or modal-image-edit (Modal):
   POST   /runpod/v2/{ENDPOINT}/run           {"input": {prompt, size, seed?, images?}} -> {"id", "status"}
   GET    /runpod/v2/{ENDPOINT}/status/{id}   -> IN_QUEUE | IN_PROGRESS | COMPLETED (output: image) | FAILED | CANCELLED
   POST   /runpod/v2/{ENDPOINT}/cancel/{id}
@@ -53,6 +59,7 @@ from runpod_render.contracts import (
     ImageParams,
     JobKind,
     JobStatus,
+    Provider,
     RenderParams,
     SubmitJobRequest,
 )
@@ -77,8 +84,11 @@ _REFERENCE_FIELDS = (("image", "image_reference", "image_url"), ("video", "video
 _UNSUPPORTED_FIELDS = ("input_reference", "reference_url", "video_url", "video_path",
                        "draft_bundle", "image_urls", "video_urls", "audio_urls", "reference_images")
 MAX_REFERENCE_BYTES = 64 * 1024 * 1024
-# The RunPod-shaped image facade: endpoint name -> job kind.
-IMAGE_ENDPOINTS = {"image-t2i": JobKind.T2I, "image-edit": JobKind.EDIT}
+# The RunPod-shaped image facade: endpoint name -> (job kind, provider).
+IMAGE_ENDPOINTS = {"image-t2i": (JobKind.T2I, Provider.RUNPOD), "image-edit": (JobKind.EDIT, Provider.RUNPOD),
+                   "modal-image-t2i": (JobKind.T2I, Provider.MODAL), "modal-image-edit": (JobKind.EDIT, Provider.MODAL)}
+# Path prefix of the video routes that name their provider.
+VIDEO_PREFIXES = {Provider.RUNPOD: "/runpod", Provider.MODAL: "/modal"}
 _RUNPOD_STATUS = {JobStatus.QUEUED.value: "IN_QUEUE", JobStatus.RUNNING.value: "IN_PROGRESS",
                   JobStatus.COMPLETED.value: "COMPLETED", JobStatus.FAILED.value: "FAILED",
                   JobStatus.CANCELLED.value: "CANCELLED"}
@@ -87,9 +97,9 @@ _SIZE = re.compile(r"(\d{2,5})[xX](\d{2,5})")
 
 def parse_image_input(endpoint: str, body) -> tuple[JobKind, ImageParams, list[bytes]]:
     """A RunPod-style `{"input": {...}}` body for the h3image endpoints -> (kind, params, reference bytes)."""
-    kind = IMAGE_ENDPOINTS.get(endpoint)
-    if kind is None:
+    if endpoint not in IMAGE_ENDPOINTS:
         raise service.NotFound(f"no image endpoint {endpoint!r}; use one of {', '.join(IMAGE_ENDPOINTS)}")
+    kind = IMAGE_ENDPOINTS[endpoint][0]
     inp = body.get("input") if isinstance(body, dict) else None
     if not isinstance(inp, dict):
         raise service.ServiceError("the request body must be {\"input\": {...}}")
@@ -183,13 +193,14 @@ def _err(status: int, message: str) -> JSONResponse:
 
 def create_compat_app(ctx: Context | None = None, *, project_name: str | None = None,
                       model_id: str | None = None, sync_timeout_s: float = 1800.0,
-                      poll_s: float = 1.0) -> FastAPI:
+                      poll_s: float = 1.0, default_provider: Provider | str | None = None) -> FastAPI:
     import os
 
     app = FastAPI(title="runpod-render FastVideo-compatible API", version="1")
     state: dict = {}
     project_name = project_name or os.environ.get("COMPAT_PROJECT", "dreamverse")
     model_id = model_id or os.environ.get("COMPAT_MODEL_ID", "fasth3")
+    default_provider = Provider(default_provider or os.environ.get("COMPAT_PROVIDER") or Provider.RUNPOD)
 
     def get_ctx() -> Context:
         if "ctx" not in state:
@@ -207,15 +218,11 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
     def _service_error(request: Request, exc: service.ServiceError):
         return _err(exc.status_code, exc.reason)
 
-    @app.get("/v1/model_info")
-    def model_info():
-        return {"served_model_name": model_id, "backend": "runpod-render"}
-
     @app.get("/healthz")
     def healthz():
         return {"ok": True}
 
-    def _submit(body: dict) -> str:
+    def _submit(body: dict, provider: Provider = Provider.RUNPOD) -> str:
         if not isinstance(body, dict):
             raise service.ServiceError("the request body must be a JSON object")
         task = body.get("task")
@@ -238,14 +245,16 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
             raise service.ServiceError(f"invalid request: {msgs}") from None
         kind = JobKind.OMNI if refs else JobKind.T2V
         c = get_ctx()
-        if kind == JobKind.OMNI and not c.settings.runpod_endpoint_omni:
-            raise service.ServiceError("reference-to-video is not configured on this server (RUNPOD_ENDPOINT_OMNI)")
+        if provider not in c.settings.providers_for(kind):
+            what = "reference-to-video" if kind == JobKind.OMNI else "text-to-video"
+            env = f"{provider.value.upper()}_ENDPOINT_{kind.value.upper()}"
+            raise service.ServiceError(f"{what} is not configured on this server ({env})")
         with c.sessions.begin() as session:
             proj = project(session)
             upload_ids = [service.store_reference(session, c.storage, proj, media_type, content_type, data).id
                           for media_type, content_type, data in refs]
             req = SubmitJobRequest(operation_id=f"compat-{uuid.uuid4().hex}", kind=kind, params=params,
-                                   reference_upload_ids=upload_ids)
+                                   reference_upload_ids=upload_ids, provider=provider)
             job, _ = service.submit_job(session, c.storage, proj, req)
             return job.id
 
@@ -271,20 +280,6 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
         c = get_ctx()
         return RedirectResponse(c.storage.presign_get(job.result_video_key, c.settings.download_ttl_s), status_code=302)
 
-    @app.post("/v1/videos")
-    async def create_video(request: Request):
-        job_id = await run_in_threadpool(_submit, await request.json())
-        return {"id": job_id, "object": "video", "status": "queued", "model": model_id}
-
-    @app.get("/v1/videos/{job_id}")
-    def get_video(job_id: str):
-        return _view(_job(job_id))
-
-    @app.get("/v1/videos/{job_id}/content")
-    def get_content(job_id: str):
-        return _content(_job(job_id))
-
-    @app.delete("/v1/videos/{job_id}")
     def delete_video(job_id: str):
         c = get_ctx()
         with c.sessions.begin() as session:
@@ -295,16 +290,15 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
                 return _view(job)
             job, attempt = service.cancel_job(session, project(session), job_id)
             view = _view(job)
-            endpoint, rp_id = (attempt.runpod_endpoint, attempt.runpod_job_id) if attempt else (None, None)
-        if rp_id:
-            scheduler._cancel_quietly(c, endpoint, rp_id)
+            target = (attempt.runpod_endpoint, attempt.runpod_job_id, attempt.provider) if attempt else None
+        if target and target[1]:
+            scheduler._cancel_quietly(c, *target)
         return view
 
-    @app.post("/v1/videos/sync")
-    async def create_video_sync(request: Request):
+    async def create_video_sync(request: Request, provider: Provider):
         import asyncio
 
-        job_id = await run_in_threadpool(_submit, await request.json())
+        job_id = await run_in_threadpool(_submit, await request.json(), provider)
         deadline = time.monotonic() + sync_timeout_s
         while time.monotonic() < deadline:
             job = _job(job_id)
@@ -315,11 +309,43 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
             await asyncio.sleep(poll_s)
         return _err(504, f"render {job_id} did not finish within {int(sync_timeout_s)} s; it keeps running")
 
+    def video_routes(prefix: str, provider: Provider) -> None:
+        """The FastVideo routes; jobs submitted under `prefix` render on `provider`."""
+
+        @app.get(prefix + "/v1/model_info")
+        def model_info():
+            return {"served_model_name": model_id, "backend": "runpod-render", "provider": provider.value}
+
+        @app.post(prefix + "/v1/videos")
+        async def create_video(request: Request):
+            job_id = await run_in_threadpool(_submit, await request.json(), provider)
+            return {"id": job_id, "object": "video", "status": "queued", "model": model_id}
+
+        @app.get(prefix + "/v1/videos/{job_id}")
+        def get_video(job_id: str):
+            return _view(_job(job_id))
+
+        @app.get(prefix + "/v1/videos/{job_id}/content")
+        def get_content(job_id: str):
+            return _content(_job(job_id))
+
+        @app.delete(prefix + "/v1/videos/{job_id}")
+        def delete(job_id: str):
+            return delete_video(job_id)
+
+        @app.post(prefix + "/v1/videos/sync")
+        async def sync(request: Request):
+            return await create_video_sync(request, provider)
+
+    video_routes("", default_provider)
+    for video_provider, video_prefix in VIDEO_PREFIXES.items():
+        video_routes(video_prefix, video_provider)
+
     # ---------------------------------------------------------------- RunPod-shaped image facade
 
     def _image_job(endpoint: str, job_id: str) -> Job:
         job = _job(job_id)
-        if IMAGE_ENDPOINTS.get(endpoint) != JobKind(job.kind):
+        if IMAGE_ENDPOINTS.get(endpoint) != (JobKind(job.kind), Provider(job.provider)):
             raise service.NotFound("image job not found")
         return job
 
@@ -341,14 +367,15 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
 
     def _submit_image(endpoint: str, body) -> str:
         kind, params, images = parse_image_input(endpoint, body)
+        provider = IMAGE_ENDPOINTS[endpoint][1]
         c = get_ctx()
         try:
-            c.settings.endpoint_for(kind)
+            c.settings.endpoint_for(kind, provider)
         except ConfigError as exc:
             raise service.ServiceError(f"{endpoint} is not configured on this server: {exc}") from None
         with c.sessions.begin() as session:
             job, _ = service.submit_image_job(session, c.storage, project(session), kind, params, images,
-                                              operation_id=f"compat-{uuid.uuid4().hex}")
+                                              operation_id=f"compat-{uuid.uuid4().hex}", provider=provider)
             return job.id
 
     @app.post("/runpod/v2/{endpoint}/run")
@@ -380,12 +407,12 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
 
     @app.get("/runpod/v2/{endpoint}/health")
     def image_health(endpoint: str):
-        kind = IMAGE_ENDPOINTS.get(endpoint)
-        if kind is None:
+        if endpoint not in IMAGE_ENDPOINTS:
             raise service.NotFound(f"no image endpoint {endpoint!r}")
+        kind, provider = IMAGE_ENDPOINTS[endpoint]
         c = get_ctx()
         try:
-            return c.runpod.health(c.settings.endpoint_for(kind))
+            return c.client(provider).health(c.settings.endpoint_for(kind, provider))
         except ConfigError as exc:
             raise service.ServiceError(f"{endpoint} is not configured on this server: {exc}") from None
 

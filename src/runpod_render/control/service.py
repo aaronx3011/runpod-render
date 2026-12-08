@@ -29,6 +29,7 @@ from runpod_render.contracts import (
     JobStatus,
     JobView,
     Manifest,
+    Provider,
     Stage,
     StageTimings,
     SubmitJobRequest,
@@ -81,6 +82,13 @@ def params_hash(req: SubmitJobRequest) -> str:
     """Canonical hash of everything that determines the render (defaults applied)."""
     canonical = {"kind": req.kind.value, "params": req.params.model_dump(mode="json"),
                  "references": list(req.reference_upload_ids)}
+    return _hash(canonical, Provider(req.provider))
+
+
+def _hash(canonical: dict, provider: Provider) -> str:
+    # The provider is hashed only when it is not RunPod, so hashes of jobs from before Modal stay valid.
+    if provider != Provider.RUNPOD:
+        canonical = {**canonical, "provider": provider.value}
     return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -151,11 +159,13 @@ def submit_job(session: Session, storage: Storage | None, project: Project,
     if req.kind in IMAGE_KINDS:
         raise Unprocessable("image jobs (t2i, edit) are submitted through the compat API's /runpod/v2 facade")
     return _insert_job(session, project, req.operation_id, req.kind, req.params.model_dump(mode="json"),
-                       list(req.reference_upload_ids), params_hash(req), storage=storage)
+                       list(req.reference_upload_ids), params_hash(req), storage=storage,
+                       provider=Provider(req.provider))
 
 
 def _insert_job(session: Session, project: Project, operation_id: str, kind: JobKind, params: dict,
-                upload_ids: list[str], phash: str, *, storage: Storage | None) -> tuple[Job, bool]:
+                upload_ids: list[str], phash: str, *, storage: Storage | None,
+                provider: Provider = Provider.RUNPOD) -> tuple[Job, bool]:
     req = _JobSpec(operation_id, kind, upload_ids)
     existing = session.scalar(select(Job).where(Job.project_id == project.id, Job.operation_id == req.operation_id))
     if existing is not None:
@@ -175,7 +185,8 @@ def _insert_job(session: Session, project: Project, operation_id: str, kind: Job
                 raise Unprocessable(f"upload {uid} has not been uploaded yet")
     job = Job(id=new_id("job"), project_id=project.id, operation_id=req.operation_id, kind=req.kind.value,
               params=params, reference_upload_ids=list(req.reference_upload_ids),
-              params_hash=phash, status=JobStatus.QUEUED.value, current_fence=0, attempt_count=0)
+              params_hash=phash, status=JobStatus.QUEUED.value, current_fence=0, attempt_count=0,
+              provider=Provider(provider).value)
     # Concurrent duplicate submits race on uq_jobs_project_operation; use a savepoint so the
     # loser can read the winner's row instead of failing.
     try:
@@ -212,7 +223,8 @@ def image_mime(data: bytes) -> str | None:
 
 
 def submit_image_job(session: Session, storage: Storage, project: Project, kind: JobKind, params: ImageParams,
-                     images: list[bytes], operation_id: str) -> tuple[Job, bool]:
+                     images: list[bytes], operation_id: str,
+                     provider: Provider = Provider.RUNPOD) -> tuple[Job, bool]:
     """Create a t2i or edit job; edit reference images are stored as uploads (deduplicated)."""
     kind = JobKind(kind)
     if kind not in IMAGE_KINDS:
@@ -228,9 +240,8 @@ def submit_image_job(session: Session, storage: Storage, project: Project, kind:
             raise Unprocessable(f"images[{i}] is not a PNG, JPEG or WebP image")
         upload_ids.append(store_reference(session, storage, project, "image", mime, data).id)
     canonical = {"kind": kind.value, "params": params.model_dump(mode="json"), "references": upload_ids}
-    phash = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return _insert_job(session, project, operation_id, kind, params.model_dump(mode="json"), upload_ids, phash,
-                       storage=None)
+    return _insert_job(session, project, operation_id, kind, params.model_dump(mode="json"), upload_ids,
+                       _hash(canonical, Provider(provider)), storage=None, provider=Provider(provider))
 
 
 def image_output_key(attempt: Attempt, mime: str) -> str:
@@ -280,7 +291,7 @@ def job_view(job: Job, current: Attempt | None) -> JobView:
                    status=JobStatus(job.status), created_at=job.created_at.isoformat(),
                    updated_at=job.updated_at.isoformat(), attempts=job.attempt_count, error=job.error,
                    timings=timings, stage=stage, video_sha256=job.result_video_sha256,
-                   video_bytes=job.result_video_bytes)
+                   video_bytes=job.result_video_bytes, provider=Provider(job.provider))
 
 
 def cancel_job(session: Session, project: Project, job_id: str) -> tuple[Job, Attempt | None]:

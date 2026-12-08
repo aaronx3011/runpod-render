@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           compose=(docker compose --env-file "$CONTROL_ENV_FILE" -f deploy/control/compose.yaml)
           "${compose[@]}" run --rm migrate
-          "${compose[@]}" up -d --wait --wait-timeout 120 --remove-orphans api fastvideo scheduler
+          "${compose[@]}" up -d --wait --wait-timeout 120 --remove-orphans api fastvideo fastvideo-modal scheduler
           "${compose[@]}" ps
           echo "deployed \`$IMAGE:$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
 

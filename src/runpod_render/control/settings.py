@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, fields
 
-from runpod_render.contracts import IMAGE_KINDS, JobKind
+from runpod_render.contracts import IMAGE_KINDS, JobKind, Provider
 
 
 class ConfigError(RuntimeError):
@@ -39,6 +39,17 @@ class Settings:
     runpod_endpoint_image_t2i: str = ""
     runpod_endpoint_image_edit: str = ""
     runpod_webhook_secret: str = ""
+    # Modal (modal_workers/app.py), side by side with RunPod. The SDK reads MODAL_TOKEN_ID / MODAL_TOKEN_SECRET.
+    # Each endpoint is a Function name in MODAL_APP; empty disables that kind on Modal.
+    modal_app: str = "render-modal"
+    modal_environment: str = ""  # Modal environment of the app; empty: the workspace default
+    modal_workspace: str = ""  # only for dashboard links to the Modal app page
+    modal_endpoint_t2v: str = ""
+    modal_endpoint_omni: str = ""
+    modal_endpoint_image_t2i: str = ""
+    modal_endpoint_image_edit: str = ""
+    modal_max_active_renders: int = 7  # Modal's own caps; RunPod keeps MAX_ACTIVE_RENDERS / MAX_ACTIVE_IMAGES
+    modal_max_active_images: int = 2
     admin_api_key: str = ""  # bearer key for /admin/v1 and the dashboard; empty disables them
     runpod_timeout_s: float = 10.0
     runpod_execution_timeout_s: int = 1800  # RunPod policy.executionTimeout
@@ -62,28 +73,50 @@ class Settings:
             return None
         return f"{self.public_base_url.rstrip('/')}/runpod/webhook/{self.runpod_webhook_secret}?attempt_id={attempt_id}"
 
-    def endpoint_for(self, kind: JobKind) -> str:
-        ep = {JobKind.T2V: self.runpod_endpoint_t2v, JobKind.OMNI: self.runpod_endpoint_omni,
-              JobKind.T2I: self.runpod_endpoint_image_t2i, JobKind.EDIT: self.runpod_endpoint_image_edit}[JobKind(kind)]
+    def _endpoints(self, provider: Provider | str) -> dict[JobKind, str]:
+        if Provider(provider) == Provider.MODAL:
+            return {JobKind.T2V: self.modal_endpoint_t2v, JobKind.OMNI: self.modal_endpoint_omni,
+                    JobKind.T2I: self.modal_endpoint_image_t2i, JobKind.EDIT: self.modal_endpoint_image_edit}
+        return {JobKind.T2V: self.runpod_endpoint_t2v, JobKind.OMNI: self.runpod_endpoint_omni,
+                JobKind.T2I: self.runpod_endpoint_image_t2i, JobKind.EDIT: self.runpod_endpoint_image_edit}
+
+    def endpoint_for(self, kind: JobKind, provider: Provider | str = Provider.RUNPOD) -> str:
+        ep = self._endpoints(provider)[JobKind(kind)]
         if not ep:
-            raise ConfigError(f"no RunPod endpoint configured for kind {kind}")
+            name = "RunPod endpoint" if Provider(provider) == Provider.RUNPOD else "Modal function"
+            raise ConfigError(f"no {name} configured for kind {kind}")
         return ep
 
+    def providers_for(self, kind: JobKind) -> list[Provider]:
+        """The providers that serve this kind, RunPod first."""
+        return [p for p in Provider if self._endpoints(p)[JobKind(kind)]]
+
     @property
-    def dashboard_endpoints(self) -> dict[str, str]:
-        """Every RunPod endpoint the dashboard watches, by label, in display order; unset ones are absent."""
-        labelled = {"t2v": self.runpod_endpoint_t2v, "omni": self.runpod_endpoint_omni,
-                    "image t2i": self.runpod_endpoint_image_t2i, "image edit": self.runpod_endpoint_image_edit}
-        return {label: ep for label, ep in labelled.items() if ep}
+    def dashboard_endpoints(self) -> dict[str, tuple[Provider, str]]:
+        """Every endpoint the dashboard watches, by label, in display order; unset ones are absent.
+
+        RunPod labels are the kind ("t2v", "image t2i"); Modal labels carry a "modal " prefix.
+        """
+        labels = {JobKind.T2V: "t2v", JobKind.OMNI: "omni", JobKind.T2I: "image t2i", JobKind.EDIT: "image edit"}
+        out: dict[str, tuple[Provider, str]] = {}
+        for provider in Provider:
+            prefix = "" if provider == Provider.RUNPOD else f"{provider.value} "
+            for kind, ep in self._endpoints(provider).items():
+                if ep:
+                    out[prefix + labels[kind]] = (provider, ep)
+        return out
 
     def model_revision_for(self, kind: JobKind) -> str:
         if kind in IMAGE_KINDS:
             return ""  # the image endpoints pin their model in the RunPod console (h3image/pins.env)
         return self.model_revision_t2v if kind == JobKind.T2V else self.model_revision_omni
 
-    def max_active_for(self, kind: JobKind | str) -> int:
-        """The global cap of the kind's family (video or image)."""
-        return self.max_active_images if JobKind(kind) in IMAGE_KINDS else self.max_active_renders
+    def max_active_for(self, kind: JobKind | str, provider: Provider | str = Provider.RUNPOD) -> int:
+        """The global cap of the kind's family (video or image) on one provider."""
+        image = JobKind(kind) in IMAGE_KINDS
+        if Provider(provider) == Provider.MODAL:
+            return self.modal_max_active_images if image else self.modal_max_active_renders
+        return self.max_active_images if image else self.max_active_renders
 
     @classmethod
     def from_env(cls, **overrides) -> Settings:
@@ -106,6 +139,13 @@ class Settings:
             "runpod_endpoint_image_t2i": _env("RUNPOD_ENDPOINT_IMAGE_T2I", ""),
             "runpod_endpoint_image_edit": _env("RUNPOD_ENDPOINT_IMAGE_EDIT", ""),
             "runpod_webhook_secret": _env("RUNPOD_WEBHOOK_SECRET", ""),
+            "modal_app": _env("MODAL_APP", "render-modal"),
+            "modal_environment": _env("MODAL_ENVIRONMENT", ""),
+            "modal_workspace": _env("MODAL_WORKSPACE", ""),
+            "modal_endpoint_t2v": _env("MODAL_ENDPOINT_T2V", ""),
+            "modal_endpoint_omni": _env("MODAL_ENDPOINT_OMNI", ""),
+            "modal_endpoint_image_t2i": _env("MODAL_ENDPOINT_IMAGE_T2I", ""),
+            "modal_endpoint_image_edit": _env("MODAL_ENDPOINT_IMAGE_EDIT", ""),
             "admin_api_key": _env("ADMIN_API_KEY", ""),
             "model_revision_t2v": _env("MODEL_REVISION_T2V", fallback_rev),
             "model_revision_omni": _env("MODEL_REVISION_OMNI", fallback_rev),
@@ -115,6 +155,8 @@ class Settings:
             "runpod_execution_timeout_s": ("RUNPOD_EXECUTION_TIMEOUT_S", int),
             "max_active_renders": ("MAX_ACTIVE_RENDERS", int),
             "max_active_images": ("MAX_ACTIVE_IMAGES", int),
+            "modal_max_active_renders": ("MODAL_MAX_ACTIVE_RENDERS", int),
+            "modal_max_active_images": ("MODAL_MAX_ACTIVE_IMAGES", int),
             "scheduler_interval_s": ("SCHEDULER_INTERVAL_S", float),
             "reconcile_interval_s": ("RECONCILE_INTERVAL_S", float),
             "presign_ttl_s": ("PRESIGN_TTL_S", int),

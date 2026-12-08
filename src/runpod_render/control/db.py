@@ -106,6 +106,8 @@ class Job(Base):
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
     operation_id: Mapped[str] = mapped_column(String(200))
     kind: Mapped[str] = mapped_column(String(10))
+    # GPU provider (contracts.Provider): runpod or modal. Added in migration 0002.
+    provider: Mapped[str] = mapped_column(String(20), default="runpod", server_default="runpod")
     params: Mapped[dict] = mapped_column(JsonB)
     reference_upload_ids: Mapped[list] = mapped_column(JsonB, default=list)
     params_hash: Mapped[str] = mapped_column(String(64))
@@ -144,6 +146,9 @@ class Attempt(Base):
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))  # denormalized for the lane check
     fence: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20))
+    # The provider the attempt was sent to. The runpod_* columns hold that provider's endpoint, job id
+    # and status (for Modal: the Function name and FunctionCall id). Added in migration 0002.
+    provider: Mapped[str] = mapped_column(String(20), default="runpod", server_default="runpod")
     runpod_endpoint: Mapped[str] = mapped_column(String(100))
     runpod_job_id: Mapped[str | None] = mapped_column(String(100))
     runpod_status: Mapped[str | None] = mapped_column(String(30))  # last status seen by the reconciler
