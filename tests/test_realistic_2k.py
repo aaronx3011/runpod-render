@@ -55,6 +55,11 @@ def test_endpoints_revisions_caps_and_labels():
     assert scheduler.family("omni") == scheduler.VIDEO
 
 
+def test_realism_trigger_is_added_once():
+    assert hq_generator.with_trigger("A close-up") == "r34l1sm\nA close-up"
+    assert hq_generator.with_trigger("r34l1sm\nA close-up") == "r34l1sm\nA close-up"
+
+
 def test_draft_params_check():
     hq_generator.check_draft_params(RenderParams(**DRAFT))
     with pytest.raises(InputError):

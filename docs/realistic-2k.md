@@ -16,7 +16,8 @@ Three job kinds on B200s, beside FastH3 (the fast "animated" look) and MiniMax-H
   (0.8): refine at 768p from noise 0.7, then upscale and refine at 2K from 0.7. Keeps the face of the draft.
 - `fast2k`: the same model, one plain 2K pass from 0.7 (NVIDIA's LoRA only). For FastH3 takes.
 
-All three render 1344x768, 124 frames (5.2 s); the 2K output is 2560x1440, 121 frames. These came out of the tests
+The worker starts `real` and `real2k` prompts with the Realism LoRA's trigger word `r34l1sm` when a prompt does
+not already (clients need not know it). All three render 1344x768, 124 frames (5.2 s); the 2K output is 2560x1440, 121 frames. These came out of the tests
 of 2026-12-08 (Camila, Yuna): the Singularity + Realism draft with the one-pass 2K Realism refine was the best
 result; a film finish (grain, halation, curve) is applied afterwards, outside this service.
 

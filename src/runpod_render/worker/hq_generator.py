@@ -54,6 +54,12 @@ UPSCALE_LORA_SCALE = 0.8
 UPSCALE_START_SIGMA = 0.7
 UPSCALE_VAE_SEED = 42
 FPS = 24
+# fal's Realism LoRA trigger word: the first line of every prompt that runs with the LoRA (the tested prompts did).
+REALISM_TRIGGER = "r34l1sm"
+
+
+def with_trigger(prompt: str) -> str:
+    return prompt if prompt.lstrip().startswith(REALISM_TRIGGER) else f"{REALISM_TRIGGER}\n{prompt}"
 
 
 def _paths() -> tuple[Path, Path]:
@@ -130,7 +136,7 @@ class RealGenerator:
     def _run(self, params: RenderParams, refs: list[Any]) -> dict:
         import torch
 
-        return self.pipe(prompt=params.prompt, references=refs, num_frames=params.num_frames,
+        return self.pipe(prompt=with_trigger(params.prompt), references=refs, num_frames=params.num_frames,
                          height=params.height, width=params.width, num_inference_steps=REAL_STEPS,
                          generator=torch.Generator().manual_seed(params.seed),
                          output=["videos", "audio", "sampling_rate"])
@@ -247,7 +253,7 @@ class UpscaleGenerator:
             native = encode_video(self.base, draft, "768p", UPSCALE_VAE_SEED)
         except (ValueError, subprocess.CalledProcessError) as exc:
             raise InputError(f"could not read the draft video: {exc}") from exc
-        text = encode_prompt(self.base, params.prompt)
+        text = encode_prompt(self.base, with_trigger(params.prompt) if kind == JobKind.REAL2K else params.prompt)
         if kind == JobKind.REAL2K:
             latent = self._refine(native, text, "768p", UPSCALE_START_SIGMA, "refine_real", params.seed)
             latent = self._refine(latent, text, "2k", UPSCALE_START_SIGMA, "refine_real", params.seed)
