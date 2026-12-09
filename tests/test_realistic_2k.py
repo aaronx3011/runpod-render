@@ -63,6 +63,9 @@ def test_realism_trigger_is_added_once():
 
 def test_draft_params_check():
     hq_generator.check_draft_params(RenderParams(**DRAFT))
+    hq_generator.check_draft_params(RenderParams(**{**DRAFT, "width": 768, "height": 1344}))  # vertical 9:16
+    with pytest.raises(InputError):
+        hq_generator.check_draft_params(RenderParams(**{**DRAFT, "width": 768, "height": 768}))
     with pytest.raises(InputError):
         hq_generator.check_draft_params(RenderParams(**{**DRAFT, "num_frames": 141}))
 
@@ -86,7 +89,11 @@ def test_submit_rules(make_ctx):
 
     assert "need references" in post("r0", "real").json()["detail"]
     assert "image or video" in post("r1", "real", [audio]).json()["detail"]
-    assert "1344x768" in post("r2", "real", [image], width=832, height=480).json()["detail"]
+    assert "1344x768 or 768x1344" in post("r2", "real", [image], width=832, height=480).json()["detail"]
+    assert "more than" in str(post("r2b", "real", [image], width=1344, height=1344).json()["detail"])
+    vertical = post("r5", "real", [image], width=768, height=1344)
+    assert vertical.status_code == 201, vertical.text
+    assert "vertical video" in post("f0", "t2v", width=768, height=1344).json()["detail"]
     assert "124 frames" in post("r3", "real", [image], num_frames=141).json()["detail"]
     ok = post("r4", "real", [image, audio])
     assert ok.status_code == 201, ok.text
@@ -283,3 +290,16 @@ def test_hq_listener_refuses_an_unconfigured_provider(make_ctx):
     png = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nyuna").decode()
     r = client.post("/v1/videos", json={"task": "ref2va", "prompt": "x", "image_reference": {"image_url": png}})
     assert r.status_code == 400 and "MODAL_ENDPOINT_REAL" in r.json()["detail"]
+
+
+def test_2k_refuses_a_vertical_draft(make_ctx):
+    ctx = make_ctx(**HQ)
+    client = TestClient(create_app(ctx))
+    project, key = new_project(ctx)
+    with ctx.sessions.begin() as s:
+        s.add(Job(id="job_tall", project_id=project.id, operation_id="tall", kind="real",
+                  params={**DRAFT, "width": 768, "height": 1344}, params_hash="h", status="completed",
+                  result_video_key="outputs/tall/video.mp4"))
+    r = client.post("/v1/jobs", headers=auth(key), json={
+        "operation_id": "up-tall", "kind": "real2k", "provider": "modal", "params": DRAFT, "source_job_id": "job_tall"})
+    assert r.status_code == 422 and "768x1344" in r.json()["detail"]

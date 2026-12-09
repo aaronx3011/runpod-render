@@ -19,11 +19,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import (
+    FASTH3_MAX_HEIGHT,
     HQ_KINDS,
     IMAGE_KINDS,
     MAX_IMAGE_REFERENCES,
     MAX_REFERENCES_BY_TYPE,
     MIN_FRAMES,
+    REAL_SIZES,
     UPSCALE_INPUT_SIZE,
     UPSCALE_KINDS,
     AttemptStatus,
@@ -180,6 +182,9 @@ def submit_job(session: Session, storage: Storage | None, project: Project,
         raise Unprocessable("source_job_id is only valid for real2k and fast2k jobs")
     if req.kind in HQ_KINDS:
         _check_hq_params(req)
+    elif req.kind in (JobKind.T2V, JobKind.OMNI) and req.params.height > FASTH3_MAX_HEIGHT:
+        raise Unprocessable(f"FastH3 renders landscape or square video up to {FASTH3_MAX_HEIGHT} high; "
+                            "use a real job for vertical video")
     if req.kind in UPSCALE_KINDS:
         if bool(req.source_job_id) == bool(upload_ids):
             raise Unprocessable(f"a {req.kind} job takes either source_job_id or one video upload, not both")
@@ -191,9 +196,10 @@ def submit_job(session: Session, storage: Storage | None, project: Project,
 
 
 def _check_hq_params(req: SubmitJobRequest) -> None:
-    width, height = UPSCALE_INPUT_SIZE
-    if (req.params.width, req.params.height) != (width, height) or req.params.num_frames != MIN_FRAMES:
-        raise Unprocessable(f"{req.kind} jobs render {width}x{height}, {MIN_FRAMES} frames (5.2 s) only")
+    sizes = REAL_SIZES if req.kind == JobKind.REAL else {UPSCALE_INPUT_SIZE}
+    if (req.params.width, req.params.height) not in sizes or req.params.num_frames != MIN_FRAMES:
+        allowed = " or ".join(f"{w}x{h}" for w, h in sorted(sizes, reverse=True))
+        raise Unprocessable(f"{req.kind} jobs render {allowed}, {MIN_FRAMES} frames (5.2 s) only")
 
 
 def source_upload(session: Session, storage: Storage | None, project: Project, source_job_id: str) -> Upload:
@@ -206,6 +212,10 @@ def source_upload(session: Session, storage: Storage | None, project: Project, s
         raise Unprocessable(f"a {source.kind} job has no draft to upscale; use a real, t2v or omni job")
     if source.status != JobStatus.COMPLETED.value or not source.result_video_key:
         raise Unprocessable(f"source job {source_job_id} is {source.status}, not completed")
+    size = ((source.params or {}).get("width"), (source.params or {}).get("height"))
+    if None not in size and size != UPSCALE_INPUT_SIZE:
+        raise Unprocessable(f"the 2K models upscale {UPSCALE_INPUT_SIZE[0]}x{UPSCALE_INPUT_SIZE[1]} landscape drafts "
+                            f"only; source job {source_job_id} is {size[0]}x{size[1]}")
     key, content_type, sha = source.result_video_key, "video/mp4", source.result_video_sha256
     if storage is not None and source.result_manifest_key:
         raw = storage.get_bytes(source.result_manifest_key)

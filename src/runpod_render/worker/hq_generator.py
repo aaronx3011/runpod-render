@@ -29,7 +29,7 @@ from typing import Any
 
 from runpod_render.contracts import (
     REAL_MODEL_REVISION,
-    UPSCALE_INPUT_SIZE,
+    REAL_SIZES,
     UPSCALE_MODEL_REVISION,
     JobKind,
     RenderParams,
@@ -76,8 +76,8 @@ def load_lora_converter(sana_code: Path):
 
 
 def check_draft_params(params: RenderParams) -> None:
-    if (params.width, params.height) != UPSCALE_INPUT_SIZE:
-        raise InputError(f"this workflow renders {UPSCALE_INPUT_SIZE[0]}x{UPSCALE_INPUT_SIZE[1]} only")
+    if (params.width, params.height) not in REAL_SIZES:
+        raise InputError("this workflow renders 1344x768 or 768x1344 (vertical) only")
     if params.num_frames != REAL_FRAMES:
         raise InputError(f"this workflow renders {REAL_FRAMES} frames (5.2 s) only")
 
