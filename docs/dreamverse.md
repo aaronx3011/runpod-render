@@ -74,7 +74,8 @@ Edit `~/.local/state/dsh-video-harness/profiles/video-harness/cordis.patch.yml`.
 ```
 
 Notes:
-- Portrait (9:16) is left out on purpose: our height limit is 768.
+- Portrait (9:16) is left out of FastH3 on purpose: FastH3 jobs stay within 768 high. `h3-real` renders it
+  (768x1344): its DreamVerse entry lists `'9:16': { 768p: [768, 1344] }`.
 
 Check the merged config (`DSH_HOME` as `run_harness_local.sh` sets it):
 
