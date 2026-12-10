@@ -11,8 +11,13 @@ both. Nothing about RunPod changed.
 | `t2i` MiniMax-H3-Image | `RUNPOD_ENDPOINT_IMAGE_T2I` | `h3image_t2i` | `ghcr.io/aaronx3011/runpod-render-h3image` |
 | `edit` MiniMax-H3-Image | `RUNPOD_ENDPOINT_IMAGE_EDIT` | `h3image_edit` | same |
 
-GPU: RTX PRO 6000 (96 GB) on both. Modal list price about $3.03 per GPU-hour plus CPU/RAM, billed per second
-including cold start (checked 2026-11). Containers scale to zero after 180 s idle.
+GPU: RTX PRO 6000 (96 GB) on both. Modal list price about $3.39 per GPU-hour plus CPU/RAM, billed per second
+including cold start (checked 2026-12). Containers scale to zero after 180 s idle.
+
+Why not B200 for FastH3 (benchmarked 2026-12-10, 5 s 1344x768): a B200 renders about 2x faster (t2v 66 s vs
+141 s warm, Omni 29 s vs 60 s) but costs 2.2x per second ($7.49 vs $3.39 per hour), so a clip never costs less
+($0.137 vs $0.133 warm t2v, more on cold starts). It also needs a fastvideo-kernel built for sm_100a, and Omni
+there runs BF16 attention: the FP4 attention kernels (attn_qat_infer) exist only for sm_120a/sm_121a.
 
 ## How it works
 
@@ -53,6 +58,25 @@ client ─► control plane ─┬─ provider=runpod ─► RunPod /run  ─►
 
 So one project can render on both at once. `max_containers` in `modal_workers/app.py` (7 video, 2 image) is the
 hard stop on Modal's side; keep it equal to the control plane's Modal caps.
+
+## Compile cache (FastH3)
+
+A new container's first render compiles kernels: on an RTX PRO 6000 about 450 s for t2v (mostly torch.compile of
+the VAE) and 190 s for Omni, against 140 s / 60 s once warm. `fasth3_t2v` and `fasth3_omni` keep the
+torch.compile (inductor), Triton and FlashInfer caches on local disk (`COMPILE_ENV`) and carry them between
+containers as one archive per worker image, GPU and kind on the Volume: `/cache/compile/<image tag>-<gpu>-<kind>.tar`.
+A container unpacks it before loading the model and, after a job that compiled something new (more than 1 MiB),
+writes a new archive under a temporary name, renames it over the old one and commits the Volume. Measured
+2026-12-10: the first render on a fresh container drops to about 265 s (t2v) and 135 s (Omni); the archives are
+about 90 MB and 30 MB, restored in 1-2 s.
+
+- The CUDA driver's PTX JIT cache (`~/.nv`, ~150 MB a container) is not carried: it missed on every new
+  container, even on the same driver version, and only grew.
+- A cache directory directly on the Volume does not work: FlashInfer keeps a log file open in it, and Volume
+  reload/commit refuse while files are open.
+- A new worker image tag starts a new archive (compiled code is only valid for one torch/CUDA/kernel build);
+  old archives can be deleted from `/cache/compile/` by hand.
+- Restore and save failures are logged and ignored: the worst case is compiling again.
 
 ## Setup
 

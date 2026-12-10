@@ -244,42 +244,129 @@ def _retire_container() -> None:
 
 _runtime = None  # one WorkerRuntime (one loaded model) per container
 
+# Compile cache. A new container's first FastH3 render compiles kernels: about 450 s for t2v (torch.compile of the
+# VAE, Triton, FlashInfer JIT) and 190 s for Omni on an RTX PRO 6000, against 140 s / 60 s warm, billed on every
+# cold start. Carrying the torch.compile, Triton and FlashInfer caches cuts the first render to about 265 s / 135 s
+# (measured 2026-12-10). The CUDA driver's PTX JIT cache (~150 MB) is left out: it missed on every new container,
+# even on the same driver, and only grew. The caches live on local disk (a cache directory on the Volume itself
+# blocks Volume operations: FlashInfer keeps a log file open) and travel between containers as one archive per
+# (worker image, GPU, kind) on the Volume: unpacked before the model loads, replaced (write, rename, commit) after
+# a job that compiled more.
+COMPILE_CACHE = Path("/root/compile-cache")
+COMPILE_ARCHIVES = Path("/cache/compile")
+COMPILE_ENV = {
+    "TORCHINDUCTOR_CACHE_DIR": f"{COMPILE_CACHE}/inductor",
+    "TORCHINDUCTOR_FX_GRAPH_CACHE": "1",
+    "TORCHINDUCTOR_AUTOGRAD_CACHE": "1",
+    "TRITON_CACHE_DIR": f"{COMPILE_CACHE}/triton",
+    "FLASHINFER_WORKSPACE_BASE": f"{COMPILE_CACHE}/flashinfer",
+}
+COMPILE_SAVE_MIN_GROWTH = 1 << 20  # bytes; below this a job only touched logs/timings, not worth a new archive
+_compile_bytes: int | None = None  # cache size at the last restore/save; None until this container restored
 
-def _video(payload: dict, generators: str = "runpod_render.worker.fastvideo_generator") -> dict:
-    """`generators`: the module whose from_env() builds this container's model (RENDER_KIND picks it)."""
-    global _runtime
+
+def compile_archive(kind: str, image: str = WORKER_IMAGE, gpu: str = GPU) -> Path:
+    """The archive's path: compiled code is only valid for the image (torch, CUDA, kernels) and GPU it came from."""
+    return COMPILE_ARCHIVES / f"{image.rsplit(':', 1)[-1][:12]}-{gpu}-{kind}.tar"
+
+
+def _skip(name: str) -> bool:
+    return name.endswith((".log", ".lock", ".tmp"))
+
+
+def cache_bytes(root: Path) -> int:
+    if not root.is_dir():
+        return 0
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file() and not _skip(p.name))
+
+
+def restore_compile_cache(archive: Path, local: Path = COMPILE_CACHE) -> int:
+    """Unpack the archive (if any) into `local`; returns the cache size afterwards. Never fails a container."""
+    local.mkdir(parents=True, exist_ok=True)
+    if archive.is_file():
+        try:
+            import tarfile
+
+            with tarfile.open(archive) as tar:
+                tar.extractall(local, filter="data")
+        except Exception as exc:  # noqa: BLE001 - a bad archive only costs the compile time it would have saved
+            print(f"compile cache: restoring {archive} failed: {exc}", flush=True)
+    return cache_bytes(local)
+
+
+def save_compile_cache(archive: Path, saved_bytes: int, local: Path = COMPILE_CACHE, commit=None) -> int:
+    """Replace the archive when `local` grew since `saved_bytes`; returns the size now on record.
+
+    Write to a unique temporary name and rename, so a reader never sees half an archive and concurrent
+    containers simply race (the last complete archive wins; anything it lacks is compiled and saved again later).
+    """
+    size = cache_bytes(local)
+    if size - saved_bytes < COMPILE_SAVE_MIN_GROWTH:
+        return saved_bytes
+    import tarfile
+    import uuid
+
+    tmp = archive.with_name(f".{archive.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tmp, "w") as tar:
+            tar.add(local, arcname=".", filter=lambda info: None if _skip(info.name) else info)
+        os.replace(tmp, archive)
+        if commit is not None:
+            commit()
+    except Exception as exc:  # noqa: BLE001 - the job already finished; the next container just compiles again
+        print(f"compile cache: saving {archive} failed: {exc}", flush=True)
+        tmp.unlink(missing_ok=True)
+        return saved_bytes
+    print(f"compile cache: saved {size >> 20} MiB to {archive}", flush=True)
+    return size
+
+
+def _video(payload: dict, generators: str = "runpod_render.worker.fastvideo_generator",
+           compile_cache: bool = False) -> dict:
+    """`generators`: the module whose from_env() builds this container's model (RENDER_KIND picks it).
+    `compile_cache`: carry compiled kernels between containers (the Function must also set COMPILE_ENV)."""
+    global _runtime, _compile_bytes
     call_id = _begin(payload)
+    archive = compile_archive(os.environ.get("RENDER_KIND", "t2v"))
+    rendered = False
     try:
         if _runtime is None:
             import importlib
 
             from runpod_render.worker.runtime import WorkerRuntime
 
+            if compile_cache and _compile_bytes is None:
+                _compile_bytes = restore_compile_cache(archive)
             _runtime = WorkerRuntime(importlib.import_module(generators).from_env(),
                                      worker_id=os.environ.get("MODAL_TASK_ID"))
         # Same handler as RunPod; the FunctionCall id plays the RunPod job id (claim, manifest).
-        return _runtime.handle({"id": call_id, "input": payload["input"]})
+        result = _runtime.handle({"id": call_id, "input": payload["input"]})
+        rendered = True
+        return result
     except Exception as exc:  # noqa: BLE001 - the runtime already reported the failure to the control plane
         _retire_container()
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}
     finally:
         _end(call_id)
+        if rendered and _compile_bytes is not None:  # after the job is done: never delays its callback
+            _compile_bytes = save_compile_cache(archive, _compile_bytes, commit=cache.commit)
 
 
 _VIDEO = {"image": video_image, "gpu": GPU, "volumes": {"/cache": cache}, "timeout": VIDEO_TIMEOUT_S,
               "max_containers": MAX_VIDEO_CONTAINERS, "scaledown_window": SCALEDOWN_S, "retries": 0}
 
 
-@app.function(**_VIDEO, env={**_COMMON_ENV, "RENDER_KIND": "t2v", "MODEL_ID": MODELS["t2v"][0],
+@app.function(**_VIDEO, env={**_COMMON_ENV, **COMPILE_ENV, "RENDER_KIND": "t2v", "MODEL_ID": MODELS["t2v"][0],
                              "MODEL_REVISION": MODELS["t2v"][1]})
 def fasth3_t2v(payload: dict) -> dict:
-    return _video(payload)
+    return _video(payload, compile_cache=True)
 
 
-@app.function(**_VIDEO, env={**_COMMON_ENV, "RENDER_KIND": "omni", "MODEL_ID": MODELS["omni"][0],
+@app.function(**_VIDEO, env={**_COMMON_ENV, **COMPILE_ENV, "RENDER_KIND": "omni", "MODEL_ID": MODELS["omni"][0],
                              "MODEL_REVISION": MODELS["omni"][1]})
 def fasth3_omni(payload: dict) -> dict:
-    return _video(payload)
+    return _video(payload, compile_cache=True)
 
 
 # ---------------------------------------------------------------- realistic draft and 2K (B200)
