@@ -149,3 +149,21 @@ def test_references_need_an_omni_endpoint(make_ctx):
     r = client.post("/v1/videos", json={**BODY, "task": None,
                                         "image_reference": [{"image_url": data_url("image/png", PNG)}]})
     assert r.status_code == 400 and "RUNPOD_ENDPOINT_OMNI" in r.json()["detail"]
+
+
+def test_unreachable_database_is_a_clear_503(make_ctx):
+    """A dead database host (VPN peer down) answers 503 with a reason within seconds, not a bare 500 minutes later."""
+    import dataclasses
+    import time
+
+    from runpod_render.control.api import create_app
+    from runpod_render.control.db import DB_UNREACHABLE, make_engine, make_sessionmaker
+
+    dead = make_engine("postgresql+psycopg://render:x@127.0.0.1:9/render")  # nothing listens on port 9
+    ctx = dataclasses.replace(make_ctx(), engine=dead, sessions=make_sessionmaker(dead))
+    started = time.monotonic()
+    r = TestClient(create_compat_app(ctx, project_name="dv-test", model_id="fasth3")).post("/v1/videos", json=BODY)
+    assert r.status_code == 503 and r.json()["detail"] == DB_UNREACHABLE
+    api = TestClient(create_app(ctx)).get("/v1/jobs/x", headers={"Authorization": "Bearer x"})
+    assert api.status_code == 503 and api.json()["reason"] == DB_UNREACHABLE
+    assert time.monotonic() - started < 30

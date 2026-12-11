@@ -173,7 +173,16 @@ class Attempt(Base):
                                                  onupdate=func.now())
 
 
+# Seconds to wait for a Postgres connection. Without it an unreachable database host (VPN peer down) leaves a request
+# hanging for minutes before a bare 500; with it the API answers 503 "database unreachable" within seconds.
+DB_CONNECT_TIMEOUT_S = 10
+DB_UNREACHABLE = "the render database is unreachable; jobs cannot be accepted or tracked until it is back"
+
+
 def make_engine(database_url: str, **kw) -> Engine:
+    if database_url.startswith("postgresql"):
+        kw.setdefault("connect_args", {}).setdefault("connect_timeout", DB_CONNECT_TIMEOUT_S)
+        kw.setdefault("pool_timeout", DB_CONNECT_TIMEOUT_S)
     return create_engine(database_url, pool_pre_ping=True, future=True, **kw)
 
 
