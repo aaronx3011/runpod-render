@@ -60,6 +60,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from runpod_render.contracts import (
     MAX_IMAGE_REFERENCES,
@@ -77,7 +78,7 @@ from runpod_render.contracts import (
 
 from . import scheduler, service
 from .context import Context
-from .db import Job, Project
+from .db import DB_UNREACHABLE, Job, Project
 from .settings import ConfigError, Settings
 
 log = logging.getLogger("runpod_render.compat")
@@ -232,6 +233,11 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
     @app.exception_handler(service.ServiceError)
     def _service_error(request: Request, exc: service.ServiceError):
         return _err(exc.status_code, exc.reason)
+
+    @app.exception_handler(OperationalError)
+    def _db_unreachable(request: Request, exc: OperationalError):
+        log.error("database error on %s %s: %s", request.method, request.url.path, exc.orig or exc)
+        return _err(503, DB_UNREACHABLE)
 
     @app.get("/healthz")
     def healthz():
