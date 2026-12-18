@@ -16,8 +16,8 @@ starts by regenerating those frames, so a shot continues in motion and sound ins
 What a listener renders follows its model id (COMPAT_MODEL_ID / --model-id), one listener per model:
   fasth3 (or any other id)   t2va -> t2v job, ref2va -> omni job (FastH3, the "animated" look)
   h3-real                    ref2va -> real job: the hyper-realistic 768p draft (B200, docs/realistic-2k.md)
-  h3-real-2k                 v2v -> real2k job: the draft at 2560x1440 with the Realism LoRA
-  open-h3-regenerate-2k      v2v -> fast2k job: the draft at 2560x1440, NVIDIA's plain 2K pass
+  h3-real-2k                 v2v -> real2k job: the draft at 2560x1440 (vertical: 1440x2560) with the Realism LoRA
+  open-h3-regenerate-2k      v2v -> fast2k job: the draft at 2560x1440 (vertical: 1440x2560), NVIDIA's plain 2K pass
 A v2v request carries the draft as its one `video_reference`. When those bytes are the video of a completed job of
 this project (a real, t2v or omni render), the 2K job reads that job's draft directly (a real job's lossless copy).
 
@@ -67,6 +67,7 @@ from runpod_render.contracts import (
     MAX_REFERENCES_BY_TYPE,
     MIN_FRAMES,
     UPSCALE_INPUT_SIZE,
+    UPSCALE_SIZES,
     ImageParams,
     JobKind,
     JobStatus,
@@ -242,7 +243,7 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
             if task not in _V2V_TASKS:
                 raise service.ServiceError(f"{model_id} serves task v2v only, not {task!r}")
             if [r[0] for r in refs] != ["video"]:
-                raise service.ServiceError(f"{model_id} takes exactly one video_reference: the 1344x768 draft")
+                raise service.ServiceError(f"{model_id} takes exactly one video_reference: the 1344x768 or 768x1344 draft")
             return UPSCALE_MODEL_IDS[model_id]
         if model_id == REAL_MODEL_ID:
             if task not in _REF_TASKS or not refs:
@@ -257,8 +258,8 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
         width, height = UPSCALE_INPUT_SIZE
         size = {"width": body.get("width", width), "height": body.get("height", height),
                 "num_frames": body.get("num_frames", MIN_FRAMES)}
-        if kind in UPSCALE_MODEL_IDS.values():  # the draft decides the size; the output is always 2560x1440
-            size = {"width": width, "height": height, "num_frames": MIN_FRAMES}
+        if kind in UPSCALE_MODEL_IDS.values():
+            size = {"num_frames": MIN_FRAMES, **_draft_size(body)}
         try:
             return RenderParams(prompt=body.get("prompt") or "", **size,
                                 **({"seed": body["seed"]} if body.get("seed") is not None else {}),
@@ -298,8 +299,17 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
             job, _ = service.submit_job(session, c.storage, proj, req)
             return job.id
 
+    def _draft_size(body: dict) -> dict:
+        """A 2K job's draft size. The request may give the draft size or the 2K size it wants (DreamVerse sends
+        2560x1440 or 1440x2560); either way only the orientation counts. Landscape when it says nothing."""
+        width, height = body.get("width"), body.get("height")
+        vertical = isinstance(width, int) and isinstance(height, int) and height > width
+        w, h = UPSCALE_INPUT_SIZE[::-1] if vertical else UPSCALE_INPUT_SIZE
+        return {"width": w, "height": h}
+
     def _submit_hq(kind: JobKind, body: dict, refs: list, provider: Provider) -> str:
-        """real, real2k and fast2k jobs. A 2K job whose draft is a completed job's video upscales that job."""
+        """real, real2k and fast2k jobs. A 2K job whose draft is a completed job's video upscales that job, at
+        that job's size (landscape or vertical)."""
         params = _params(body, kind)
         c = get_ctx()
         if provider not in c.settings.providers_for(kind):
@@ -315,6 +325,11 @@ def create_compat_app(ctx: Context | None = None, *, project_name: str | None = 
                                          Job.status == JobStatus.COMPLETED.value,
                                          Job.kind.in_(service.UPSCALE_SOURCE_KINDS))
                     .order_by(Job.finished_at.desc()).limit(1))
+            if source_job_id is not None:
+                source = session.get(Job, source_job_id)
+                size = ((source.params or {}).get("width"), (source.params or {}).get("height"))
+                if size in UPSCALE_SIZES:
+                    params = params.model_copy(update={"width": size[0], "height": size[1]})
             if source_job_id is None:
                 upload_ids = [service.store_reference(session, c.storage, proj, media_type, content_type, data).id
                               for media_type, content_type, data in refs]

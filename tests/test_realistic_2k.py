@@ -3,6 +3,10 @@ hand-off from a real draft to its 2K job, the compat listeners per model id, and
 
 import base64
 import hashlib
+import shutil
+import subprocess
+import sys
+import types
 
 import httpx
 import pytest
@@ -74,7 +78,7 @@ def test_draft_params_check():
 
 
 def test_submit_rules(make_ctx):
-    ctx = make_ctx(modal_endpoint_t2v="fasth3_t2v", **HQ)
+    ctx = make_ctx(modal_endpoint_t2v="fasth3_t2v", modal_endpoint_omni="fasth3_omni", **HQ)
     client = TestClient(create_app(ctx))
     project, key = new_project(ctx)
     image = store(ctx, project)
@@ -93,7 +97,11 @@ def test_submit_rules(make_ctx):
     assert "more than" in str(post("r2b", "real", [image], width=1344, height=1344).json()["detail"])
     vertical = post("r5", "real", [image], width=768, height=1344)
     assert vertical.status_code == 201, vertical.text
-    assert "vertical video" in post("f0", "t2v", width=768, height=1344).json()["detail"]
+    for op, kind, (w, h) in (("f0", "t2v", (768, 1344)), ("f0b", "t2v", (480, 832)), ("f0c", "omni", (768, 1344))):
+        refs = [image] if kind == "omni" else []
+        r = post(op, kind, refs, width=w, height=h)  # FastH3 renders vertical 9:16 too
+        assert r.status_code == 201, r.text
+    assert "more than" in str(post("f1", "t2v", width=1344, height=1344).json()["detail"])
     assert "124 frames" in post("r3", "real", [image], num_frames=141).json()["detail"]
     ok = post("r4", "real", [image, audio])
     assert ok.status_code == 201, ok.text
@@ -292,14 +300,123 @@ def test_hq_listener_refuses_an_unconfigured_provider(make_ctx):
     assert r.status_code == 400 and "MODAL_ENDPOINT_REAL" in r.json()["detail"]
 
 
-def test_2k_refuses_a_vertical_draft(make_ctx):
+def test_2k_of_a_vertical_draft(make_ctx):
     ctx = make_ctx(**HQ)
     client = TestClient(create_app(ctx))
     project, key = new_project(ctx)
+    tall = {**DRAFT, "width": 768, "height": 1344}
     with ctx.sessions.begin() as s:
-        s.add(Job(id="job_tall", project_id=project.id, operation_id="tall", kind="real",
+        s.add(Job(id="job_tall", project_id=project.id, operation_id="tall", kind="real", params=tall,
+                  params_hash="h", status="completed", result_video_key="outputs/tall/video.mp4",
+                  result_video_sha256=hashlib.sha256(b"TALL").hexdigest()))
+        s.add(Job(id="job_small", project_id=project.id, operation_id="small", kind="t2v",
+                  params={**DRAFT, "width": 832, "height": 480}, params_hash="h", status="completed",
+                  result_video_key="outputs/small/video.mp4", result_video_sha256="b" * 64))
+
+    ctx.storage.put_bytes("outputs/tall/video.mp4", b"TALL", "video/mp4")
+
+    def post(op, params, source):
+        return client.post("/v1/jobs", headers=auth(key), json={
+            "operation_id": op, "kind": "real2k", "provider": "modal", "params": params, "source_job_id": source})
+
+    r = post("up-tall", tall, "job_tall")
+    assert r.status_code == 201, r.text
+    assert r.json()["source_job_id"] == "job_tall"
+    r = post("up-wrong", DRAFT, "job_tall")  # a landscape 2K job of a vertical draft
+    assert r.status_code == 422 and "send that size" in r.json()["detail"]
+    r = post("up-small", {**DRAFT, "width": 832, "height": 480}, "job_small")
+    assert r.status_code == 422 and "1344x768 or 768x1344" in r.json()["detail"]
+
+
+def test_compat_2k_follows_the_draft_orientation(make_ctx):
+    ctx = make_ctx(**HQ)
+    project, _ = new_project(ctx, name="dv-hq")
+    draft = b"\x00\x00\x00\x18ftypmp42tall-draft"
+    with ctx.sessions.begin() as s:
+        s.add(Job(id="job_tall", project_id=project.id, operation_id="d", kind="real",
                   params={**DRAFT, "width": 768, "height": 1344}, params_hash="h", status="completed",
-                  result_video_key="outputs/tall/video.mp4"))
-    r = client.post("/v1/jobs", headers=auth(key), json={
-        "operation_id": "up-tall", "kind": "real2k", "provider": "modal", "params": DRAFT, "source_job_id": "job_tall"})
-    assert r.status_code == 422 and "768x1344" in r.json()["detail"]
+                  result_video_key="outputs/p/job_tall/a/video.mp4",
+                  result_video_sha256=hashlib.sha256(draft).hexdigest(), result_video_bytes=len(draft)))
+    ctx.storage.put_bytes("outputs/p/job_tall/a/video.mp4", draft, "video/mp4")
+    big = TestClient(create_compat_app(ctx, project_name="dv-hq", model_id="h3-real-2k", default_provider="modal"))
+
+    def size(body, video):
+        mp4 = "data:video/mp4;base64," + base64.b64encode(video).decode()
+        r = big.post("/v1/videos", json={"task": "v2v", "prompt": "Yuna", **body, "video_reference": {"video_url": mp4}})
+        assert r.status_code == 200, r.text
+        with ctx.sessions() as s:
+            job = s.get(Job, r.json()["id"])
+            return job.source_job_id, (job.params["width"], job.params["height"])
+
+    # A completed job's draft upscales at that job's size, whatever size the request names (or none).
+    assert size({}, draft) == ("job_tall", (768, 1344))
+    assert size({"width": 2560, "height": 1440}, draft) == ("job_tall", (768, 1344))
+    # An unknown draft takes the request's orientation: DreamVerse names the 2K size it wants.
+    other = b"\x00\x00\x00\x18ftypmp42other"
+    assert size({"width": 1440, "height": 2560}, other) == (None, (768, 1344))
+    assert size({"width": 2560, "height": 1440}, other + b"2") == (None, (1344, 768))
+    assert size({}, other + b"3") == (None, (1344, 768))
+
+
+# ---------------------------------------------------------------- the 2K worker's vertical presets
+
+
+def test_upscale_presets_follow_the_draft():
+    assert hq_generator.upscale_presets((1344, 768)) == ("768p", "2k")
+    assert hq_generator.upscale_presets((768, 1344)) == ("768v", "2kv")
+    assert hq_generator.upscale_presets((1440, 2560)) == ("768v", "2kv")
+    # Each preset is (height, width, rows kept): the vertical ones are the landscape ones on their side.
+    for land, tall in (("768p", "768v"), ("2k", "2kv")):
+        h, w, keep = hq_generator.SIZE_PRESETS[land]
+        assert hq_generator.SIZE_PRESETS[tall] == (w, h, w) and keep == h
+
+
+@pytest.mark.skipif(shutil.which("ffprobe") is None, reason="needs ffmpeg")
+def test_video_size_reads_the_draft(tmp_path):
+    path = tmp_path / "tall.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=768x1344:d=0.2", "-pix_fmt",
+                    "yuv420p", str(path)], check=True)
+    assert hq_generator.video_size(path) == (768, 1344)
+
+
+class _Latent:
+    def __init__(self, shape):
+        self.shape = shape
+
+    def to(self, device):
+        return self
+
+    def float(self):
+        return self
+
+
+def test_refine_upscales_vertical_drafts_in_one_pass(monkeypatch):
+    calls = []
+    upscaler = types.ModuleType("open_h3.upscaler")
+    upscaler.upscale = lambda node, native, target: calls.append((native.shape, target)) or _Latent(target)
+    sigmas = types.ModuleType("open_h3.sigmas")
+    sigmas.shifted_grid = lambda sigma, steps: [sigma]
+    package = types.ModuleType("open_h3")
+    package.upscaler, package.sigmas = upscaler, sigmas
+    monkeypatch.setitem(sys.modules, "open_h3", package)
+    monkeypatch.setitem(sys.modules, "open_h3.upscaler", upscaler)
+    monkeypatch.setitem(sys.modules, "open_h3.sigmas", sigmas)
+
+    class Pipe:
+        node, device = "node", "cuda"
+
+        def set_stage(self, stage):
+            self.stage = stage
+
+        def refine(self, low, text, seed):
+            return low
+
+    gen = object.__new__(hq_generator.UpscaleGenerator)
+    gen.pipe = Pipe()
+    vertical_768 = gen._refine(_Latent((24, 37, 84, 48)), "t", "768v", 0.7, "refine_real", 1)
+    assert vertical_768.shape == (24, 37, 84, 48) and calls == []  # already at the 768p grid: refined as is
+    gen._refine(vertical_768, "t", "2kv", 0.7, "refine_real", 1)
+    assert calls == [((24, 37, 84, 48), (24, 37, 160, 90))] and gen.pipe.keep_rows == 2560
+    calls.clear()
+    gen._refine(_Latent((24, 37, 48, 84)), "t", "2k", 0.7, "refine", 1)
+    assert calls == [((24, 37, 48, 84), (24, 37, 90, 160))] and gen.pipe.keep_rows == 1440

@@ -53,6 +53,7 @@ Edit `~/.local/state/dsh-video-harness/profiles/video-harness/cordis.patch.yml`.
             modelId: fasth3
             frameSizes:
               '16:9': { 480p: [832, 480], 768p: [1344, 768] }
+              '9:16': { 480p: [480, 832], 768p: [768, 1344] }
               '1:1':  { 480p: [480, 480], 768p: [768, 768] }
             numFramesByDurationSec: { 5: 124 }
             maxReferences: 0
@@ -67,6 +68,7 @@ Edit `~/.local/state/dsh-video-harness/profiles/video-harness/cordis.patch.yml`.
             modelId: fasth3
             frameSizes:
               '16:9': { 480p: [832, 480], 768p: [1344, 768] }
+              '9:16': { 480p: [480, 832], 768p: [768, 1344] }
               '1:1':  { 480p: [480, 480], 768p: [768, 768] }
             numFramesByDurationSec: { 5: 124 }
             maxReferences: 12
@@ -74,8 +76,10 @@ Edit `~/.local/state/dsh-video-harness/profiles/video-harness/cordis.patch.yml`.
 ```
 
 Notes:
-- Portrait (9:16) is left out of FastH3 on purpose: FastH3 jobs stay within 768 high. `h3-real` renders it
-  (768x1344): its DreamVerse entry lists `'9:16': { 768p: [768, 1344] }`.
+- Every model renders vertical (9:16) video too, within the same pixel budget as 1344x768: FastH3 t2v and Omni at
+  768x1344 or 480x832, `h3-real` at 768x1344, and the 2K entries (`h3-real-2k`, `open-h3-regenerate-2k`) list
+  `'9:16': { 1440p: [1440, 2560] }` beside `'16:9': { 1440p: [2560, 1440] }`. A vertical draft gives a vertical 2K
+  video; the size DreamVerse asks for only matters when the draft is not a job of this service.
 
 Check the merged config (`DSH_HOME` as `run_harness_local.sh` sets it):
 
