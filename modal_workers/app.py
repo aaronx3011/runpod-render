@@ -52,7 +52,7 @@ VIDEO_TIMEOUT_S = 2400  # model load on a cold container + one render (RunPod ex
 IMAGE_TIMEOUT_S = 2400  # SGLang start-up on a cold container + one image
 
 # Worker images, built by the worker-image / h3image-worker workflows (public on GHCR). Same code as RunPod.
-WORKER_IMAGE = "ghcr.io/aaronx3011/runpod-render-worker:6794e43da114d953fe3ff25d0b45b3972c22b283"
+WORKER_IMAGE = "ghcr.io/aaronx3011/runpod-render-worker:3e0f9fac2b2ad7cef7cb4f35e6f9915117fdff57"
 H3IMAGE_IMAGE = "ghcr.io/aaronx3011/runpod-render-h3image:87bb3c7d3715cd6ae47169b154f7630601561b51"
 
 # Folders of a repo the workers never load, left out of the download (they would add 109 GB): Omni's plain
