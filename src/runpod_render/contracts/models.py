@@ -16,10 +16,9 @@ SCHEMA_VERSION = 1
 
 # Hard limits enforced at submit time (decision #482). The worker re-checks them.
 MAX_WIDTH = 1344
-MAX_HEIGHT = 1344  # portrait real drafts (768x1344); every job stays within MAX_PIXELS
+MAX_HEIGHT = 1344  # vertical 9:16 video (768x1344, 480x832); every job stays within MAX_PIXELS
 MAX_PIXELS = 1344 * 768
-# FastH3 (t2v, omni) renders landscape and square only: its height stays within this.
-FASTH3_MAX_HEIGHT = 768
+DEFAULT_HEIGHT = 768  # a request without a size renders 1344x768 landscape
 # FastH3 (MiniMax-H3) generates 5-15 s at 24 fps on the causal-VAE grid `17 * n + 5`:
 # 124 frames (5.2 s) to 362 frames (15.1 s). FastVideo rejects anything off that grid.
 MIN_FRAMES = 124
@@ -67,12 +66,15 @@ UPSCALE_KINDS = frozenset({JobKind.REAL2K, JobKind.FAST2K})
 HQ_KINDS = frozenset({JobKind.REAL}) | UPSCALE_KINDS
 # Kinds that take reference uploads.
 REFERENCE_KINDS = frozenset({JobKind.OMNI, JobKind.EDIT, JobKind.REAL}) | UPSCALE_KINDS
-# The draft canvas the 2K model upscales (MiniMax-H3 768P) and what it outputs.
+# The draft canvas the 2K model upscales (MiniMax-H3 768P) and what it outputs, landscape (16:9) by default.
 UPSCALE_INPUT_SIZE = (1344, 768)
 UPSCALE_OUTPUT_SIZE = (2560, 1440)
-# What a real draft may be: MiniMax-H3's 768p landscape canvas, or the same grid turned on its side for vertical
-# (9:16) video. MiniMax-H3 supports both (its model card lists 9:16); the 2K models take the landscape one only.
-REAL_SIZES = frozenset({UPSCALE_INPUT_SIZE, UPSCALE_INPUT_SIZE[::-1]})
+# Each 2K draft size and its 2K output: the landscape canvas, and the same grid turned on its side for vertical
+# (9:16) video. Open-H3-Regenerate-2K's presets are landscape, but its transformer and latent upscaler take any
+# shape on the 16-pixel grid; the worker adds the vertical presets.
+UPSCALE_SIZES = {UPSCALE_INPUT_SIZE: UPSCALE_OUTPUT_SIZE, UPSCALE_INPUT_SIZE[::-1]: UPSCALE_OUTPUT_SIZE[::-1]}
+# What a real draft (and so a 2K job's draft) may be: MiniMax-H3 supports both (its model card lists 9:16).
+REAL_SIZES = frozenset(UPSCALE_SIZES)
 # What the B200 workers load; the control plane's MODEL_REVISION_REAL / MODEL_REVISION_2K default to these.
 REAL_MODEL_REVISION = "singularity-v2@1259cf1+realism-lora"
 UPSCALE_MODEL_REVISION = "open-h3-regenerate-2k@b4f2361"
@@ -128,7 +130,7 @@ class RenderParams(_Strict):
     prompt: Annotated[str, Field(min_length=1, max_length=4000)]
     negative_prompt: Annotated[str, Field(max_length=4000)] = ""
     width: Annotated[int, Field(ge=64, le=MAX_WIDTH, multiple_of=16)] = MAX_WIDTH
-    height: Annotated[int, Field(ge=64, le=MAX_HEIGHT, multiple_of=16)] = FASTH3_MAX_HEIGHT
+    height: Annotated[int, Field(ge=64, le=MAX_HEIGHT, multiple_of=16)] = DEFAULT_HEIGHT
     num_frames: Annotated[int, Field(ge=MIN_FRAMES, le=MAX_FRAMES)] = MIN_FRAMES
     fps: Annotated[int, Field(ge=1, le=60)] = 24
     # None = the model contract's default (FastH3 t2v: 9 sigma points; Omni: contract num_inference_steps).

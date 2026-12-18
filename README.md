@@ -18,7 +18,7 @@ The same workers also run on **Modal**, side by side: each job picks its provide
 and the dashboard shows both. See [`docs/modal.md`](docs/modal.md).
 
 Beside FastH3, a **hyper-realistic / 2K workflow** runs on B200s: `real` (Singularity + Realism LoRA 768p drafts
-with audio), then `real2k` / `fast2k` (NVIDIA's Open-H3-Regenerate-2K to 2560x1440). See
+with audio), then `real2k` / `fast2k` (NVIDIA's Open-H3-Regenerate-2K to 2560x1440, or 1440x2560 for vertical drafts). See
 [`docs/realistic-2k.md`](docs/realistic-2k.md).
 
 All cross-process payloads are in [`src/runpod_render/contracts`](src/runpod_render/contracts/models.py).

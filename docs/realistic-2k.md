@@ -6,7 +6,7 @@ Three job kinds on B200s, beside FastH3 (the fast "animated" look) and MiniMax-H
 |---|---|---|
 | 1. Image | `t2i` / `edit` (MiniMax-H3-Image) | same |
 | 2. Small video, 1344x768 + audio | `t2v` / `omni` (FastH3, RTX PRO 6000) | `real` (B200) |
-| 3. Big video, 2560x1440 + the draft's audio | `fast2k` (B200) | `real2k` (B200) |
+| 3. Big video, 2560x1440 (vertical: 1440x2560) + the draft's audio | `fast2k` (B200) | `real2k` (B200) |
 
 - `real`: MiniMax-H3 Ref2VA with the community fine-tune **Singularity v2** as its transformer and fal's **Realism
   People LoRA** merged in (1.0), 50 steps, cuDNN attention. Needs at least one image or video reference (audio
@@ -17,7 +17,7 @@ Three job kinds on B200s, beside FastH3 (the fast "animated" look) and MiniMax-H
 - `fast2k`: the same model, one plain 2K pass from 0.7 (NVIDIA's LoRA only). For FastH3 takes.
 
 The worker starts `real` and `real2k` prompts with the Realism LoRA's trigger word `r34l1sm` when a prompt does
-not already (clients need not know it). All three render 1344x768, 124 frames (5.2 s); `real` also renders vertical video at 768x1344 (9:16, the same grid turned on its side; MiniMax-H3 supports it). The 2K models take landscape drafts only and refuse a vertical source job. The 2K output is 2560x1440, 121 frames. These came out of the tests
+not already (clients need not know it). All three render 1344x768, 124 frames (5.2 s); `real` also renders vertical video at 768x1344 (9:16, the same grid turned on its side; MiniMax-H3 supports it). The 2K jobs take either: a landscape draft gives 2560x1440, a vertical one 1440x2560, 121 frames. Open-H3-Regenerate-2K's presets are landscape only, so the worker adds the same grids turned on their side and decides by the draft video itself. A 2K job's width and height are its draft's size (1344x768 or 768x1344); with `source_job_id` they must match the source job, and the compat listener fills them in from it (or, for a draft it does not know, from the orientation of the size the request names). These came out of the tests
 of 2026-12-08 (Camila, Yuna): the Singularity + Realism draft with the one-pass 2K Realism refine was the best
 result; a film finish (grain, halation, curve) is applied afterwards, outside this service.
 

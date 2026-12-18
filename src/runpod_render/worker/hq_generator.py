@@ -8,6 +8,7 @@ Two models, one per endpoint, selected with `RENDER_KIND`:
   Writes `video.mp4` (with audio) and `draft-lossless.mkv` (RGB, lossless, same audio) for the 2K step.
 - `upscale` (`UpscaleGenerator`, kinds `real2k` and `fast2k`): NVIDIA's Open-H3-Regenerate-2K, standard forward,
   on one draft video (the job's single video reference) -> 2560x1440, 121 frames, with the draft's audio put back.
+  A vertical draft (taller than wide) gives 1440x2560: the same grids turned on their side (`SIZE_PRESETS`).
   `real2k`: refine at 768p from noise 0.7, then upscale and refine at 2K from 0.7, both with NVIDIA's LoRA plus the
   Realism LoRA (0.8). `fast2k`: one 2K pass from 0.7 with NVIDIA's LoRA alone.
 
@@ -30,6 +31,7 @@ from typing import Any
 from runpod_render.contracts import (
     REAL_MODEL_REVISION,
     REAL_SIZES,
+    UPSCALE_INPUT_SIZE,
     UPSCALE_MODEL_REVISION,
     JobKind,
     RenderParams,
@@ -54,6 +56,12 @@ UPSCALE_LORA_SCALE = 0.8
 UPSCALE_START_SIGMA = 0.7
 UPSCALE_VAE_SEED = 42
 FPS = 24
+# Open-H3-Regenerate-2K's size presets, as (height, width, rows kept after decoding) like its RESOLUTIONS table.
+# Its own presets are landscape only; "768v" and "2kv" are the same grids turned on their side for 9:16 drafts.
+# The transformer and the latent upscaler take any shape; only the preset tables (and the upscaler's two-pass rule,
+# which compares heights) assume 16:9, so the worker keeps its own table and upscales itself.
+SIZE_PRESETS = {"768p": (768, 1344, 768), "2k": (1440, 2560, 1440),
+                "768v": (1344, 768, 1344), "2kv": (2560, 1440, 2560)}
 # fal's Realism LoRA trigger word: the first line of every prompt that runs with the LoRA (the tested prompts did).
 REALISM_TRIGGER = "r34l1sm"
 
@@ -84,6 +92,20 @@ def check_draft_params(params: RenderParams) -> None:
 
 def _ffmpeg(*args: str, data: bytes | None = None) -> None:
     subprocess.run(["ffmpeg", "-v", "error", "-y", *args], input=data, check=True)
+
+
+def video_size(path: Path) -> tuple[int, int]:
+    """(width, height) of a video's first video stream."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                          "-of", "csv=p=0:s=x", str(path)], capture_output=True, text=True, check=True).stdout
+    width, height = (int(x) for x in out.strip().splitlines()[0].split("x")[:2])
+    return width, height
+
+
+def upscale_presets(draft_size: tuple[int, int]) -> tuple[str, str]:
+    """The (768p, 2K) presets for a draft: vertical ones when it is taller than wide."""
+    width, height = draft_size
+    return ("768v", "2kv") if height > width else ("768p", "2k")
 
 
 class RealGenerator:
@@ -222,18 +244,29 @@ class UpscaleGenerator:
                                  resolution="768p", vae="standard")
         finally:
             adapters.StageMerger.__init__ = merger_init
+        # encode_video reads the draft size from these tables: add the vertical canvas beside the landscape one.
+        from open_h3 import pipeline as op
+        width, height = UPSCALE_INPUT_SIZE
+        op.INPUT_SIZES.setdefault("768v", (height, width))
+        op.NATIVE_SHAPES.setdefault("768v", (24, 37, width // 16, height // 16))
         self.load_s = time.monotonic() - started
         log.info("2K loaded in %.0f s", self.load_s)
 
     def _refine(self, latent, text, resolution: str, sigma: float, stage: str, seed: int):
-        from open_h3.pipeline import RESOLUTIONS
+        from open_h3 import upscaler
         from open_h3.sigmas import shifted_grid
 
         pipe = self.pipe
-        height, width, pipe.keep_rows = RESOLUTIONS[resolution]
-        pipe.target_shape = (24, 37, height // 16, width // 16)
+        height, width, pipe.keep_rows = SIZE_PRESETS[resolution]
+        target = pipe.target_shape = (24, 37, height // 16, width // 16)
         pipe.sigmas = shifted_grid(sigma, 3)
-        low = pipe.upscale(latent.to(pipe.device))
+        # Pipeline.upscale, minus its two-pass rule for targets above 2K: that rule compares heights with the
+        # landscape 2K grid, so it would send a vertical 2K target through a landscape pass first.
+        latent = latent.to(pipe.device)
+        if tuple(latent.shape) == target:
+            low = latent.float()
+        else:
+            low = upscaler.upscale(pipe.node, latent, target).to(pipe.device)
         pipe.set_stage(stage)
         return pipe.refine(low, text, seed)
 
@@ -250,15 +283,21 @@ class UpscaleGenerator:
         draft = videos[0].path
         started = time.monotonic()
         try:
-            native = encode_video(self.base, draft, "768p", UPSCALE_VAE_SEED)
-        except (ValueError, subprocess.CalledProcessError) as exc:
+            draft_size = video_size(draft)
+            small, big = upscale_presets(draft_size)
+            native = encode_video(self.base, draft, small, UPSCALE_VAE_SEED)
+        except (ValueError, IndexError, subprocess.CalledProcessError) as exc:
             raise InputError(f"could not read the draft video: {exc}") from exc
+        # The draft decides the orientation; the job's size only says what the client expected.
+        if upscale_presets((params.width, params.height)) != (small, big):
+            log.warning("the draft is %dx%d but the job says %dx%d: following the draft", *draft_size,
+                        params.width, params.height)
         text = encode_prompt(self.base, with_trigger(params.prompt) if kind == JobKind.REAL2K else params.prompt)
         if kind == JobKind.REAL2K:
-            latent = self._refine(native, text, "768p", UPSCALE_START_SIGMA, "refine_real", params.seed)
-            latent = self._refine(latent, text, "2k", UPSCALE_START_SIGMA, "refine_real", params.seed)
+            latent = self._refine(native, text, small, UPSCALE_START_SIGMA, "refine_real", params.seed)
+            latent = self._refine(latent, text, big, UPSCALE_START_SIGMA, "refine_real", params.seed)
         else:
-            latent = self._refine(native, text, "2k", UPSCALE_START_SIGMA, "refine", params.seed)
+            latent = self._refine(native, text, big, UPSCALE_START_SIGMA, "refine", params.seed)
         frames = self.pipe.decode(latent)
         torch.cuda.synchronize()
         render_s = time.monotonic() - started
