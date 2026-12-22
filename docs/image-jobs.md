@@ -39,7 +39,7 @@ shape under `/runpod/v2/{endpoint}`, where `endpoint` is `image-t2i` or `image-e
   active attempt, so a result shows up within one client poll instead of one reconcile interval.
 - `POST /runpod/v2/{endpoint}/cancel/{id}`, `GET /runpod/v2/{endpoint}/health`
 
-So DreamVerse switches by configuration: `runpod.apiBase: http://10.8.0.6:18090/runpod/v2`,
+So DreamVerse switches by configuration: `runpod.apiBase: http://10.8.0.13:18090/runpod/v2`,
 `generateEndpoint: image-t2i`, `editEndpoint: image-edit`, and `apiKeyEnv: ''` (no key; the plugin
 learns to send none).
 
