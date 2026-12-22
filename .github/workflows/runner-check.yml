@@ -10,7 +10,7 @@ permissions: {}
 jobs:
   check:
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, linux, x64, lesbian]
+    runs-on: [self-hosted, homelab-deploy]
     timeout-minutes: 5
     steps:
       - run: |
