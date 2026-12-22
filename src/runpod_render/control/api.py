@@ -14,6 +14,7 @@ from typing import Annotated
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, text, tuple_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import (
@@ -34,7 +35,7 @@ from runpod_render.contracts import (
 
 from . import admin, scheduler, service
 from .context import Context
-from .db import Attempt, Job, Project, Upload, new_id
+from .db import DB_UNREACHABLE, Attempt, Job, Project, Upload, new_id
 from .settings import Settings
 from .storage import upload_key
 
@@ -86,6 +87,11 @@ def create_app(ctx: Context | None = None) -> FastAPI:
     @app.exception_handler(service.ServiceError)
     def _service_error(request: Request, exc: service.ServiceError):
         return JSONResponse({"detail": exc.reason, "ok": False, "reason": exc.reason}, status_code=exc.status_code)
+
+    @app.exception_handler(OperationalError)
+    def _db_unreachable(request: Request, exc: OperationalError):
+        log.error("database error on %s %s: %s", request.method, request.url.path, exc.orig or exc)
+        return JSONResponse({"detail": DB_UNREACHABLE, "ok": False, "reason": DB_UNREACHABLE}, status_code=503)
 
     def _view(session: Session, job: Job) -> JobView:
         current = session.get(Attempt, job.current_attempt_id) if job.current_attempt_id else None
