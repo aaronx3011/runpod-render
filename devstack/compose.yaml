@@ -30,6 +30,7 @@ x-control-env: &control-env
   ADMIN_API_KEY: dev-admin-key # dashboard: http://127.0.0.1:58080/dashboard
   MAX_ACTIVE_RENDERS: "7"
   RECONCILE_INTERVAL_S: "5"
+  SPEND_INTERVAL_S: "0" # the fake RunPod has no billing
 
 services:
   postgres:

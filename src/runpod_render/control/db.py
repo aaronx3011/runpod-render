@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     JSON,
@@ -26,6 +27,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -171,6 +173,30 @@ class Attempt(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
                                                  onupdate=func.now())
+
+
+class SpendHour(Base):
+    """What a provider charged in one UTC hour, per item (Modal app, RunPod product, model). Written by spend.py."""
+
+    __tablename__ = "spend_hourly"
+    __table_args__ = (Index("ix_spend_hourly_hour", "hour"),)
+
+    provider: Mapped[str] = mapped_column(String(20), primary_key=True)
+    hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    item: Mapped[str] = mapped_column(String(200), primary_key=True)
+    amount_usd: Mapped[Decimal] = mapped_column(Numeric(16, 9))
+
+
+class SpendSync(Base):
+    """How far each provider's spending was read, and the last error."""
+
+    __tablename__ = "spend_sync"
+
+    provider: Mapped[str] = mapped_column(String(20), primary_key=True)
+    covered_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_ok_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    balance_usd: Mapped[Decimal | None] = mapped_column(Numeric(16, 9))
 
 
 def make_engine(database_url: str, **kw) -> Engine:

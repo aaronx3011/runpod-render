@@ -8,19 +8,20 @@ import hmac
 import threading
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from importlib.resources import files
-from typing import Annotated
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
-from fastapi import Depends, FastAPI, Header, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from runpod_render.contracts import IMAGE_KINDS, JobKind, JobStatus, Provider
 
-from . import service
+from . import service, spend
 from .context import Context
 from .db import ACTIVE_ATTEMPT_STATUSES, Attempt, Job, Project, Upload
 
@@ -146,6 +147,27 @@ def register(app: FastAPI, get_ctx, get_session) -> None:
                          for p in projects],
             "jobs": [_job(j, names.get(j.project_id), attempts.get(j.current_attempt_id)) for j in jobs],
         }
+
+    @app.get("/admin/v1/spend", dependencies=[Admin])
+    def spending(session: Db, first: Annotated[date | None, Query(alias="from")] = None,
+                 last: Annotated[date | None, Query(alias="to")] = None, tz: str = Query("UTC", max_length=64),
+                 bucket: Literal["hour", "day", "week", "month"] = "day"):
+        """What the providers charged on the local days from..to, both included (default: the last 30 days)."""
+        try:
+            zone = ZoneInfo(tz)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise HTTPException(422, "unknown time zone") from None
+        last = last or datetime.now(zone).date()
+        if any(d and not 2020 <= d.year <= 2100 for d in (first, last)):
+            raise HTTPException(422, "choose a date from 2020 on")
+        first = first or last - timedelta(days=29)
+        if first > last:
+            raise HTTPException(422, "from must not be after to")
+        if (last - first).days > 366:
+            raise HTTPException(422, "choose at most one year")
+        if bucket == "hour" and (last - first).days > 6:
+            raise HTTPException(422, "hours are available for at most 7 days")
+        return spend.summarize(session, first, last, zone, bucket)
 
     @app.get("/admin/v1/jobs/{job_id}", dependencies=[Admin])
     def job_detail(job_id: str, session: Db):

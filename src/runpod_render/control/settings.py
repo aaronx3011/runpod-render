@@ -65,6 +65,11 @@ class Settings:
     modal_max_active_renders: int = 7
     modal_max_active_images: int = 2
     modal_max_active_hq: int = 2
+    # Spending page (docs/spending.md): how often the providers' billing is read, and how far back. 0 disables it.
+    spend_interval_s: float = 600.0
+    spend_backfill_days: int = 180
+    modal_billing: bool = False  # a Modal token is present; the SDK reads it itself
+    fireworks_api_key: str = ""  # only for its billing numbers
     admin_api_key: str = ""  # bearer key for /admin/v1 and the dashboard; empty disables them
     runpod_timeout_s: float = 10.0
     runpod_execution_timeout_s: int = 1800  # RunPod policy.executionTimeout
@@ -181,6 +186,8 @@ class Settings:
             "modal_endpoint_image_edit": _env("MODAL_ENDPOINT_IMAGE_EDIT", ""),
             "modal_endpoint_real": _env("MODAL_ENDPOINT_REAL", ""),
             "modal_endpoint_2k": _env("MODAL_ENDPOINT_2K", ""),
+            "modal_billing": bool(_env("MODAL_TOKEN_ID") and _env("MODAL_TOKEN_SECRET")),
+            "fireworks_api_key": _env("FIREWORKS_API_KEY", ""),
             "admin_api_key": _env("ADMIN_API_KEY", ""),
             "model_revision_t2v": _env("MODEL_REVISION_T2V", fallback_rev),
             "model_revision_omni": _env("MODEL_REVISION_OMNI", fallback_rev),
@@ -198,6 +205,8 @@ class Settings:
             "modal_max_active_hq": ("MODAL_MAX_ACTIVE_HQ", int),
             "scheduler_interval_s": ("SCHEDULER_INTERVAL_S", float),
             "reconcile_interval_s": ("RECONCILE_INTERVAL_S", float),
+            "spend_interval_s": ("SPEND_INTERVAL_S", float),
+            "spend_backfill_days": ("SPEND_BACKFILL_DAYS", int),
             "presign_ttl_s": ("PRESIGN_TTL_S", int),
             "download_ttl_s": ("DOWNLOAD_TTL_S", int),
             "lease_s": ("LEASE_S", int),
