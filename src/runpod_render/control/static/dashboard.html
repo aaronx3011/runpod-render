@@ -10,10 +10,12 @@
     color-scheme: light dark;
     --bg: #f6f7f9; --panel: #fff; --text: #1b1f24; --muted: #667085; --line: #e4e7ec;
     --accent: #3a5bd9; --ok: #12805c; --warn: #b54708; --bad: #c4320a; --run: #3a5bd9; --idle: #667085;
+    --c-modal: #257de0; --c-runpod: #f47230; --c-fireworks: #00b894; --grid: #e7e7e7; --axis: #c2c2c2;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #111418; --panel: #1a1e24; --text: #e6e8eb; --muted: #98a2b3; --line: #2b313a;
-            --accent: #7b96ff; --ok: #3ccb8f; --warn: #f5a524; --bad: #ff6b4a; --run: #7b96ff; --idle: #98a2b3; }
+            --accent: #7b96ff; --ok: #3ccb8f; --warn: #f5a524; --bad: #ff6b4a; --run: #7b96ff; --idle: #98a2b3;
+            --c-modal: #338ced; --c-runpod: #e76624; --c-fireworks: #00a888; --grid: #2b313a; --axis: #475467; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
@@ -78,11 +80,36 @@
   #login input { width: 100%; margin: 12px 0; }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--ok); margin-right: 6px; }
   .dot.stale { background: var(--bad); }
+  nav button { border-color: transparent; background: none; color: var(--muted); }
+  nav button[aria-current="page"] { color: var(--text); font-weight: 600; background: var(--bg); border-color: var(--line); }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  .filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  @media (max-width: 600px) { header { flex-wrap: wrap; gap: 8px 12px; padding: 10px 14px; } main { padding: 14px 14px 30px; } }
+  .summary { display: grid; grid-template-columns: minmax(200px, 1.3fr) repeat(3, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  @media (max-width: 900px) { .summary { grid-template-columns: 1fr 1fr; } .summary .hero { grid-column: 1 / -1; } }
+  .hero .value { font-size: 48px; line-height: 1.1; font-variant-numeric: normal; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-weight: 400; color: var(--muted); font-size: 12px; }
+  #spendApp { transition: opacity .15s; } #spendApp.loading { opacity: .55; }
+  #chart { position: relative; padding: 14px 14px 8px; }
+  #chart svg { display: block; width: 100%; }
+  #chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  #chart text.cap { fill: var(--text); font-weight: 600; }
+  #chart .hit { fill: transparent; outline: none; }
+  #chart g.col:hover .seg, #chart g.col:focus-within .seg { filter: brightness(1.12); }
+  #chart g.col:hover .hit, #chart g.col:focus-within .hit { fill: color-mix(in srgb, var(--accent) 7%, transparent); }
+  #tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgb(0 0 0 / .16); min-width: 150px; z-index: 1; }
+  #tip .row { display: flex; gap: 8px; align-items: center; } #tip .row b { margin-left: auto; font-variant-numeric: tabular-nums; }
+  #tip .key { width: 12px; height: 2px; border-radius: 1px; }
+  .scroll { overflow-x: auto; } .scroll.tall { max-height: 460px; overflow-y: auto; }
+  .scroll.tall th { position: sticky; top: 0; background: var(--panel); }
+  tfoot td { font-weight: 600; border-top: 1px solid var(--line); border-bottom: 0; }
 </style>
 </head>
 <body>
 <header>
   <h1>Render dashboard</h1>
+  <nav id="tabs" hidden><button id="tabRenders" type="button">Renders</button> <button id="tabSpend" type="button">Spending</button></nav>
   <span class="muted" id="updated"></span>
   <span class="spacer"></span>
   <label class="muted"><input type="checkbox" id="auto" checked> auto-refresh</label>
@@ -139,6 +166,35 @@
   </section>
 </main>
 
+<main id="spendApp" hidden>
+  <div class="filters">
+    <span id="presets" class="filters" style="margin:0"></span>
+    <label class="muted">From <input type="date" id="sFrom"></label>
+    <label class="muted">to <input type="date" id="sTo"></label>
+    <label class="muted">Group by <select id="sBucket"><option value="hour">hour</option><option value="day">day</option><option value="week">week</option><option value="month">month</option></select></label>
+  </div>
+  <div class="err" id="spendErr" role="alert"></div>
+  <p class="muted" id="spendGap" hidden style="margin:0 0 12px"></p>
+  <div class="summary" id="spendTiles"></div>
+  <section>
+    <h2><span id="chartTitle">Spending</span><span class="spacer"></span><span class="legend" id="legend"></span></h2>
+    <div id="chart"></div>
+  </section>
+  <section>
+    <h2 id="tableTitle">By day</h2>
+    <div class="scroll tall"><table><thead id="spendHead"></thead><tbody id="spendRows"></tbody><tfoot id="spendFoot"></tfoot></table></div>
+  </section>
+  <section>
+    <h2>What it went to</h2>
+    <div class="scroll"><table><thead><tr><th>Service</th><th>App, product or model</th><th class="num">Amount</th><th class="num">Share</th></tr></thead><tbody id="spendItems"></tbody></table></div>
+  </section>
+  <section>
+    <h2>Where the numbers come from</h2>
+    <div class="scroll"><table><thead><tr><th>Service</th><th>Last read</th><th>History since</th><th class="num">Balance left</th><th>Status</th></tr></thead><tbody id="spendSources"></tbody></table></div>
+  </section>
+  <p class="muted">Charges as each provider reports them, in US dollars, before credits, taxes and invoice discounts. The last hours can still go up. Days are in <span id="sTz"></span> time.</p>
+</main>
+
 <script>
 (() => {
   const KEY = "rr_admin_key";
@@ -185,7 +241,7 @@
 
   function showLogin(msg) {
     clearInterval(timer); timer = null;
-    $("app").hidden = true; $("logout").hidden = true; $("login").hidden = false;
+    $("app").hidden = true; $("spendApp").hidden = true; $("tabs").hidden = true; $("logout").hidden = true; $("login").hidden = false;
     $("loginErr").textContent = msg || "";
   }
 
@@ -397,12 +453,182 @@
     if (!quiet) $("detailSec").scrollIntoView({behavior: "smooth"});
   }
 
-  function start() {
-    $("login").hidden = true; $("app").hidden = false; $("logout").hidden = false;
-    refresh();
-    clearInterval(timer);
-    timer = setInterval(() => { if ($("auto").checked && !document.hidden) refresh(); }, 3000);
+  // ---- spending (/admin/v1/spend, docs/spending.md)
+  const SPEND = [["modal", "Modal"], ["runpod", "RunPod"], ["fireworks", "Fireworks"]]; // stack and color order: fixed
+  const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const usd = (n) => n.toLocaleString("en-US", {style: "currency", currency: "USD"});
+  const cents = (n) => n > 0 && n < 0.005 ? "<$0.01" : usd(n);
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const local = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+  const plus = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+  const PRESETS = [
+    ["today", "Today", (t) => [t, t]], ["yesterday", "Yesterday", (t) => [plus(t, -1), plus(t, -1)]],
+    ["7d", "7 days", (t) => [plus(t, -6), t]], ["30d", "30 days", (t) => [plus(t, -29), t]], ["90d", "90 days", (t) => [plus(t, -89), t]],
+    ["month", "This month", (t) => [new Date(t.getFullYear(), t.getMonth(), 1), t]],
+    ["last", "Last month", (t) => [new Date(t.getFullYear(), t.getMonth() - 1, 1), new Date(t.getFullYear(), t.getMonth(), 0)]],
+  ];
+  let sp = {preset: "30d", from: "", to: "", bucket: "day"}, spData = null, spSeq = 0;
+  try { sp = {...sp, ...JSON.parse(localStorage.getItem("rr_spend") || "{}")}; } catch { /* keep the defaults */ }
+
+  const nDays = () => Math.round((local(sp.to) - local(sp.from)) / 864e5) + 1;
+  function applyPreset() {
+    const p = PRESETS.find(([k]) => k === sp.preset);
+    if (p) [sp.from, sp.to] = p[2](new Date()).map(iso);
+    if (!sp.from || !sp.to) { sp.preset = "30d"; return applyPreset(); }
   }
+  function setRange(change) {
+    Object.assign(sp, change); applyPreset();
+    if (!("bucket" in change)) sp.bucket = nDays() <= 2 ? "hour" : nDays() <= 92 ? "day" : "month";
+    refreshSpend();
+  }
+  function syncFilters() {
+    $("presets").replaceChildren(...PRESETS.map(([k, label]) =>
+      el("button", {type: "button", "aria-pressed": String(k === sp.preset), onclick: () => setRange({preset: k})}, label)));
+    $("sFrom").value = sp.from; $("sTo").value = sp.to; $("sFrom").max = sp.to; $("sTo").min = sp.from;
+    $("sBucket").querySelector("[value=hour]").disabled = nDays() > 7;
+    $("sBucket").value = sp.bucket;
+  }
+  function bucketLabel(key, long) {
+    if (sp.bucket === "hour") {
+      const d = new Date(key), h = d.toLocaleTimeString([], {hour: "numeric"});
+      return long || nDays() > 1 ? d.toLocaleDateString([], {month: "short", day: "numeric"}) + ", " + h : h;
+    }
+    const d = local(key);
+    if (sp.bucket === "month") return d.toLocaleDateString([], {month: long ? "long" : "short", year: "numeric"});
+    const s = d.toLocaleDateString([], long ? {weekday: "short", month: "short", day: "numeric", year: "numeric"} : {month: "short", day: "numeric"});
+    return sp.bucket === "week" && long ? "Week of " + s : s;
+  }
+  const active = (d) => SPEND.filter(([p]) => d.by_provider[p] || d.sources.some((s) => s.provider === p));
+  const swatch = (p) => el("span", {class: "swatch", style: `background:var(--c-${p})`});
+
+  function svg(tag, attrs = {}, ...kids) {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) k.startsWith("on") ? n.addEventListener(k.slice(2), v) : n.setAttribute(k, v);
+    n.append(...kids); return n;
+  }
+  function niceMax(v) {
+    if (v <= 0) return 1;
+    const p = 10 ** Math.floor(Math.log10(v));
+    return [1, 2, 4, 6, 8, 10].map((m) => m * p).find((m) => m >= v);
+  }
+  function drawChart(d) {
+    const box = $("chart"), W = Math.max(300, box.clientWidth - 28), H = 260, L = 48, R = 8, T = 22, B = 24;
+    const s = d.series, max = niceMax(Math.max(0, ...s.map((x) => x.total)));
+    const y = (v) => T + (H - T - B) * (1 - v / max), band = (W - L - R) / s.length;
+    const bw = Math.max(1, Math.min(24, band - 2)), gap = bw >= 4 ? 2 : 0;
+    const root = svg("svg", {viewBox: `0 0 ${W} ${H}`, height: H, role: "group", "aria-label": `Spending from ${d.from} to ${d.to}, ${usd(d.total)}. The table below has every value.`});
+    for (let i = 0; i <= 4; i++) {
+      const v = max * i / 4;
+      root.append(svg("line", {x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: i ? "var(--grid)" : "var(--axis)", "stroke-width": 1}),
+        svg("text", {x: L - 8, y: y(v) + 4, "text-anchor": "end"}, "$" + (max % 4 ? v.toFixed(2) : v.toLocaleString("en-US"))));
+    }
+    const tip = el("div", {id: "tip", hidden: ""});
+    const top = s.reduce((a, x, i) => x.total > s[a].total ? i : a, 0);
+    const every = Math.ceil(s.length / Math.max(1, Math.floor((W - L - R) / (sp.bucket === "hour" && nDays() > 1 ? 96 : 60))));
+    s.forEach((x, i) => {
+      const x0 = L + band * i, cx = x0 + band / 2, g = svg("g", {class: "col"});
+      const parts = SPEND.filter(([p]) => x.amounts[p] > 0);
+      const show = () => {
+        tip.replaceChildren(el("div", {class: "muted"}, bucketLabel(x.start, true)),
+          ...parts.map(([p, name]) => el("div", {class: "row"}, el("span", {class: "key", style: `background:var(--c-${p})`}), el("span", {class: "muted"}, name), el("b", {}, cents(x.amounts[p])))),
+          el("div", {class: "row"}, "Total", el("b", {}, cents(x.total))));
+        tip.hidden = false;
+        const left = 14 + cx * (box.clientWidth - 28) / W;
+        tip.style.left = Math.max(4, left + tip.offsetWidth + 16 > box.clientWidth ? left - tip.offsetWidth - 14 : left + 14) + "px";
+        tip.style.top = "24px";
+      };
+      g.append(svg("rect", {class: "hit", x: x0, y: T, width: band, height: H - T - B, tabindex: 0, role: "img",
+        "aria-label": `${bucketLabel(x.start, true)}: ${usd(x.total)}`, onpointerenter: show, onfocus: show,
+        onpointerleave: () => { tip.hidden = true; }, onblur: () => { tip.hidden = true; }}));
+      let base = 0;
+      parts.forEach(([p], k) => {
+        const y0 = y(base), y1 = y(base + x.amounts[p]), last = k === parts.length - 1;
+        base += x.amounts[p];
+        const h = Math.max(y0 - y1 - (k ? gap : 0), 0.75), b = y1 + h, r = last ? Math.min(4, bw / 2, h) : 0, l = cx - bw / 2;
+        g.append(svg("path", {class: "seg", fill: `var(--c-${p})`, "pointer-events": "none",
+          d: `M${l},${b}V${y1 + r}q0,${-r} ${r},${-r}H${l + bw - r}q${r},0 ${r},${r}V${b}Z`}));
+      });
+      if (i === top && x.total > 0) g.append(svg("text", {class: "cap", x: Math.min(W - 26, Math.max(L + 22, cx)), y: y(x.total) - 6, "text-anchor": "middle", "pointer-events": "none"}, cents(x.total)));
+      if (i % every === 0) root.append(svg("text", {x: cx, y: H - 7, "text-anchor": "middle"}, bucketLabel(x.start)));
+      root.append(g);
+    });
+    box.replaceChildren(root, tip);
+  }
+
+  function renderSpend(d) {
+    const cols = active(d), one = d.from === d.to;
+    const range = one ? local(d.from).toLocaleDateString([], {weekday: "long", month: "long", day: "numeric"})
+      : [d.from, d.to].map((x) => local(x).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"})).join(" – ");
+    const before = one ? "the day before" : `the ${nDays()} days before`;
+    const compare = d.previous_total === null ? "" : `${cents(d.previous_total)} ${before}`;
+    $("spendTiles").replaceChildren(
+      el("div", {class: "tile hero"}, el("div", {class: "label"}, "Total spent"), el("div", {class: "value"}, usd(d.total)), el("div", {class: "muted"}, range), el("div", {class: "muted"}, compare)),
+      ...cols.map(([p, name]) => el("div", {class: "tile"}, el("div", {class: "label"}, swatch(p), name), el("div", {class: "value"}, cents(d.by_provider[p] || 0)),
+        el("div", {class: "muted"}, d.total ? Math.round(100 * (d.by_provider[p] || 0) / d.total) + "% of the total" : ""),
+        p === "fireworks" ? null : el("div", {class: "muted"}, `${d.renders[p] || 0} finished renders`))));
+    $("legend").replaceChildren(...cols.map(([p, name]) => el("span", {}, swatch(p), name)));
+    $("chartTitle").textContent = "Spending by " + d.bucket; $("tableTitle").textContent = "By " + d.bucket;
+    if (d.series.length) drawChart(d);
+
+    $("spendHead").replaceChildren(el("tr", {}, el("th", {}, d.bucket[0].toUpperCase() + d.bucket.slice(1)), ...cols.map(([, n]) => el("th", {class: "num"}, n)), el("th", {class: "num"}, "Total")));
+    const rows = [...d.series].reverse().filter((x) => d.bucket !== "hour" || x.total > 0);
+    $("spendRows").replaceChildren(...(rows.length ? rows.map((x) => el("tr", {}, el("td", {class: "nw"}, bucketLabel(x.start, true)),
+      ...cols.map(([p]) => el("td", {class: "num" + (x.amounts[p] ? "" : " muted")}, x.amounts[p] ? cents(x.amounts[p]) : "–")),
+      el("td", {class: "num"}, x.total ? cents(x.total) : "–"))) : [el("tr", {}, el("td", {colspan: cols.length + 2, class: "empty"}, "Nothing was charged in this time frame."))]));
+    $("spendFoot").replaceChildren(el("tr", {}, el("td", {}, "Total"), ...cols.map(([p]) => el("td", {class: "num"}, cents(d.by_provider[p] || 0))), el("td", {class: "num"}, usd(d.total))));
+
+    const names = Object.fromEntries(SPEND);
+    $("spendItems").replaceChildren(...(d.items.length ? d.items.map((i) => el("tr", {}, el("td", {class: "nw"}, swatch(i.provider), names[i.provider] || i.provider), el("td", {}, i.item),
+      el("td", {class: "num"}, cents(i.amount)), el("td", {class: "num"}, d.total ? (100 * i.amount / d.total).toFixed(1) + "%" : "–"))) : [el("tr", {}, el("td", {colspan: 4, class: "empty"}, "Nothing was charged in this time frame."))]));
+    $("spendSources").replaceChildren(...(d.sources.length ? d.sources.map((s) => el("tr", {}, el("td", {class: "nw"}, swatch(s.provider), names[s.provider] || s.provider), el("td", {class: "nw"}, fmtTime(s.updated_at)),
+      el("td", {class: "nw"}, s.covered_from ? new Date(s.covered_from).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"}) : "—"), el("td", {class: "num"}, s.balance === null ? "—" : usd(s.balance)),
+      el("td", {class: s.error ? "err" : ""}, s.error ? "Not updated: " + s.error : "OK"))) : [el("tr", {}, el("td", {colspan: 5, class: "empty"}, "Nothing has been read yet. The first read starts with the scheduler."))]));
+    $("sTz").textContent = d.tz;
+    const gaps = d.sources.filter((s) => s.covered_from && new Date(s.covered_from) > local(d.from));
+    $("spendGap").hidden = !gaps.length;
+    $("spendGap").textContent = "Not included: " + gaps.map((s) => `${names[s.provider] || s.provider} before ${new Date(s.covered_from).toLocaleDateString([], {month: "short", day: "numeric", year: "numeric"})}`).join(", ") + ". Older history is added little by little after the first start.";
+  }
+
+  async function refreshSpend() {
+    const seq = ++spSeq;
+    applyPreset();
+    if (sp.bucket === "hour" && nDays() > 7) sp.bucket = "day"; // "This month" grows past what hours allow
+    syncFilters();
+    localStorage.setItem("rr_spend", JSON.stringify(sp));
+    $("spendApp").classList.add("loading");
+    try {
+      const d = await api("/admin/v1/spend?" + new URLSearchParams({from: sp.from, to: sp.to, tz: TZ, bucket: sp.bucket}));
+      if (seq !== spSeq) return;
+      spData = d; renderSpend(d); $("spendErr").textContent = "";
+      $("updated").replaceChildren(el("span", {class: "dot"}), "updated " + new Date().toLocaleTimeString());
+    } catch (e) {
+      if (seq !== spSeq) return;
+      if (e.auth) return showLogin("That key was not accepted.");
+      $("spendErr").textContent = "Could not load the spending: " + e.message;
+    } finally { if (seq === spSeq) $("spendApp").classList.remove("loading"); }
+  }
+  $("sBucket").addEventListener("change", (e) => setRange({bucket: e.target.value}));
+  for (const [id, k] of [["sFrom", "from"], ["sTo", "to"]]) $(id).addEventListener("change", (e) => {
+    if (!e.target.value) return syncFilters();
+    const next = {preset: "", from: sp.from, to: sp.to, [k]: e.target.value};
+    if (next.from > next.to) next[k === "from" ? "to" : "from"] = e.target.value;
+    setRange(next);
+  });
+  addEventListener("resize", () => { if (spData && !$("spendApp").hidden) drawChart(spData); });
+
+  const onSpend = () => location.hash === "#spending";
+  function start() {
+    const spend = onSpend();
+    $("login").hidden = true; $("app").hidden = spend; $("spendApp").hidden = !spend; $("tabs").hidden = false; $("logout").hidden = false;
+    $("tabRenders").setAttribute("aria-current", spend ? "false" : "page"); $("tabSpend").setAttribute("aria-current", spend ? "page" : "false");
+    const run = spend ? refreshSpend : refresh;
+    run();
+    clearInterval(timer);
+    timer = setInterval(() => { if ($("auto").checked && !document.hidden && !$("chart").contains(document.activeElement)) run(); }, spend ? 60000 : 3000);
+  }
+  $("tabRenders").addEventListener("click", () => { location.hash = "renders"; });
+  $("tabSpend").addEventListener("click", () => { location.hash = "spending"; });
+  addEventListener("hashchange", () => { if (localStorage.getItem(KEY)) start(); });
 
   $("loginForm").addEventListener("submit", (e) => { e.preventDefault(); localStorage.setItem(KEY, $("key").value.trim()); $("key").value = ""; start(); });
   $("logout").addEventListener("click", () => { localStorage.removeItem(KEY); showLogin(); });

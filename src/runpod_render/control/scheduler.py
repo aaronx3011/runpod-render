@@ -56,6 +56,7 @@ from .context import Context
 from .db import ACTIVE_ATTEMPT_STATUSES, Attempt, Job, Project, Upload, new_id, utcnow
 from .runpod import RunAccepted, RunNotDelivered, RunPodError, RunUncertain
 from .settings import ConfigError
+from .spend import SpendCollector
 from .storage import output_prefix
 
 log = logging.getLogger("runpod_render.scheduler")
@@ -464,8 +465,9 @@ def reconcile_once(ctx: Context) -> dict[str, str | None]:
 
 
 class Scheduler:
-    def __init__(self, ctx: Context) -> None:
+    def __init__(self, ctx: Context, *, spend: SpendCollector | None = None) -> None:
         self.ctx = ctx
+        self.spend = spend  # its thread only runs in the active scheduler
         self.stop = threading.Event()
 
     def run_forever(self) -> None:
@@ -481,6 +483,8 @@ class Scheduler:
             if self.stop.is_set():
                 return
             log.info("scheduler active (max %d renders)", s.max_active_renders)
+            if self.spend:
+                self.spend.start(self.stop)
             next_reconcile = 0.0
             try:
                 while not self.stop.is_set():

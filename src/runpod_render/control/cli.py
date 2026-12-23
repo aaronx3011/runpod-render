@@ -87,7 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "scheduler":
         from .context import Context
         from .scheduler import Scheduler
-        sched = Scheduler(Context.build(settings))
+        from .spend import SpendCollector
+        ctx = Context.build(settings)
+        sched = Scheduler(ctx, spend=SpendCollector(ctx))
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: sched.stop.set())
         sched.run_forever()

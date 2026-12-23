@@ -186,7 +186,7 @@ def make_ctx(pg_url, s3_url, bucket):
 
     engine = make_engine(pg_url)
     with engine.begin() as c:
-        c.execute(text("TRUNCATE attempts, jobs, uploads, projects CASCADE"))
+        c.execute(text("TRUNCATE attempts, jobs, uploads, projects, spend_hourly, spend_sync CASCADE"))
     made = []
 
     def factory(runpod=None, modal=None, **over):

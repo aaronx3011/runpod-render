@@ -15,7 +15,8 @@ Clients ─► control plane (FastAPI + Postgres + scheduler)        src/runpod_
 ```
 
 The same workers also run on **Modal**, side by side: each job picks its provider, each provider has its own caps,
-and the dashboard shows both. See [`docs/modal.md`](docs/modal.md).
+and the dashboard shows both. See [`docs/modal.md`](docs/modal.md). What both charge, by day, is on the
+dashboard's Spending page ([`docs/spending.md`](docs/spending.md)).
 
 Beside FastH3, a **hyper-realistic / 2K workflow** runs on B200s: `real` (Singularity + Realism LoRA 768p drafts
 with audio), then `real2k` / `fast2k` (NVIDIA's Open-H3-Regenerate-2K to 2560x1440, or 1440x2560 for vertical drafts). See
